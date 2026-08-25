@@ -191,6 +191,23 @@ test('anthropic conversion rejects malformed tool results', () => {
   }
 });
 
+test('anthropic conversion rejects every unsupported or malformed message content block', () => {
+  for (const content of [
+    [{ type: 'text', text: 'valid' }, { type: 'image', source: {} }],
+    [{ type: 'text', text: 'valid' }, { type: 'thinking', thinking: 'reasoning' }],
+    [{ type: 'text', text: 'valid' }, { type: 'unknown' }],
+    [{ type: 'text', text: 'valid' }, null],
+    [{ type: 'text' }],
+    [{ type: 'tool_use', id: 'call_0', input: {} }],
+    [{ type: 'tool_result', tool_use_id: 'call_0' }]
+  ]) {
+    assert.throws(
+      () => anthropicRequestToChat({ model: 'gpt-5.6-terra-dzus', messages: [{ role: 'user', content }] }),
+      (error) => error.status === 400 && error.body?.error?.type === 'invalid_request_error'
+    );
+  }
+});
+
 test('anthropic messages proxy streams chat completion deltas as anthropic events', async () => {
   const server = createProxyServer({
     apiKey: 'secret',

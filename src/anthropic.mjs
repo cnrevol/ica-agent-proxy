@@ -156,9 +156,21 @@ function anthropicMessageToChat(message) {
     return [{ role: message.role, content: message.content ?? '' }];
   }
 
+  for (const part of message.content) {
+    if (!part || typeof part !== 'object') {
+      throw compatibilityError('Anthropic message content blocks must be objects.');
+    }
+    if (!['text', 'tool_use', 'tool_result'].includes(part.type)) {
+      throw compatibilityError(`Unsupported Anthropic message content block type: ${part.type}.`);
+    }
+    if (part.type === 'text' && typeof part.text !== 'string') {
+      throw compatibilityError('Anthropic text content must be a string.');
+    }
+  }
+
   const text = message.content
     .filter((part) => part.type === 'text')
-    .map((part) => part.text ?? '')
+    .map((part) => part.text)
     .join('');
   const toolUses = message.content.filter((part) => part.type === 'tool_use');
   const toolResults = message.content.filter((part) => part.type === 'tool_result');
@@ -219,7 +231,7 @@ function requiredString(value, field) {
 
 function toolResultContent(value) {
   if (typeof value === 'string') return value;
-  if (!Array.isArray(value) || value.some((part) => part.type !== 'text' || typeof part.text !== 'string')) {
+  if (!Array.isArray(value) || value.some((part) => !part || part.type !== 'text' || typeof part.text !== 'string')) {
     throw compatibilityError('Anthropic tool_result content must be text.');
   }
   return value.map((part) => part.text).join('');
