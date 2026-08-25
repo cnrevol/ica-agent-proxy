@@ -1,3 +1,5 @@
+import { sseDataPayloads } from './sse.mjs';
+
 export function anthropicRequestToChat(request) {
   const convertedMessages = [];
   for (const message of request.messages ?? []) {
@@ -69,74 +71,62 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
   };
   yield { type: 'message_start', message };
 
-  const decoder = new TextDecoder();
-  let buffer = '';
   let textBlockOpen = false;
   const toolBlocks = new Map();
 
-  for await (const chunk of readable) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    let boundary;
-    while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const separator = buffer.match(/\r?\n\r?\n/)[0];
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + separator.length);
-      const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
-      if (!data) continue;
+  for await (const data of sseDataPayloads(readable)) {
+    if (data === '[DONE]') {
+      if (textBlockOpen) yield { type: 'content_block_stop', index: 0 };
+      for (const [, block] of toolBlocks) {
+        yield { type: 'content_block_stop', index: block.outputIndex };
+      }
+      yield {
+        type: 'message_delta',
+        delta: { stop_reason: toolBlocks.size > 0 ? 'tool_use' : 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 0 }
+      };
+      yield { type: 'message_stop' };
+      return;
+    }
 
-      if (data === '[DONE]') {
-        if (textBlockOpen) yield { type: 'content_block_stop', index: 0 };
-        for (const [index, block] of toolBlocks) {
-          yield { type: 'content_block_stop', index: block.outputIndex };
-        }
-        yield {
-          type: 'message_delta',
-          delta: { stop_reason: toolBlocks.size > 0 ? 'tool_use' : 'end_turn', stop_sequence: null },
-          usage: { output_tokens: 0 }
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      throw new Error('Malformed upstream SSE JSON frame.');
+    }
+
+    const delta = payload.choices?.[0]?.delta ?? {};
+    if (delta.content) {
+      if (!textBlockOpen) {
+        textBlockOpen = true;
+        yield { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } };
+      }
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta.content } };
+    }
+
+    for (const call of delta.tool_calls ?? []) {
+      const rawIndex = call.index ?? 0;
+      let block = toolBlocks.get(rawIndex);
+      if (!block) {
+        block = {
+          outputIndex: (textBlockOpen ? 1 : 0) + toolBlocks.size,
+          id: call.id ?? `toolu_${messageId}_${rawIndex}`,
+          name: call.function?.name ?? ''
         };
-        yield { type: 'message_stop' };
-        return;
+        toolBlocks.set(rawIndex, block);
+        yield {
+          type: 'content_block_start',
+          index: block.outputIndex,
+          content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} }
+        };
       }
-
-      let payload;
-      try {
-        payload = JSON.parse(data);
-      } catch {
-        throw new Error('Malformed upstream SSE JSON frame.');
-      }
-
-      const delta = payload.choices?.[0]?.delta ?? {};
-      if (delta.content) {
-        if (!textBlockOpen) {
-          textBlockOpen = true;
-          yield { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } };
-        }
-        yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta.content } };
-      }
-
-      for (const call of delta.tool_calls ?? []) {
-        const rawIndex = call.index ?? 0;
-        let block = toolBlocks.get(rawIndex);
-        if (!block) {
-          block = {
-            outputIndex: (textBlockOpen ? 1 : 0) + toolBlocks.size,
-            id: call.id ?? `toolu_${messageId}_${rawIndex}`,
-            name: call.function?.name ?? ''
-          };
-          toolBlocks.set(rawIndex, block);
-          yield {
-            type: 'content_block_start',
-            index: block.outputIndex,
-            content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} }
-          };
-        }
-        if (call.function?.arguments) {
-          yield {
-            type: 'content_block_delta',
-            index: block.outputIndex,
-            delta: { type: 'input_json_delta', partial_json: call.function.arguments }
-          };
-        }
+      if (call.function?.arguments) {
+        yield {
+          type: 'content_block_delta',
+          index: block.outputIndex,
+          delta: { type: 'input_json_delta', partial_json: call.function.arguments }
+        };
       }
     }
   }

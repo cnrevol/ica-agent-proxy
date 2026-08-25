@@ -11,6 +11,7 @@ import {
   openAiError,
   responsesRequestToChat
 } from './translate.mjs';
+import { sseDataPayloads } from './sse.mjs';
 
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 
@@ -139,71 +140,56 @@ export function createProxyServer({
 export async function* chatSseToResponseEvents(readable, responseId, model) {
   if (!readable) throw new Error('Upstream stream has no body.');
 
-  const decoder = new TextDecoder();
-  let buffer = '';
   let textItem;
   const toolItems = new Map();
-  let completed = false;
 
   yield { type: 'response.created', response: responseObject(responseId, model, [], 'in_progress') };
 
-  for await (const chunk of readable) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    let boundary;
-    while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const separator = buffer.match(/\r?\n\r?\n/)[0];
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + separator.length);
-      const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
-      if (!data) continue;
-      if (data === '[DONE]') {
-        for (const [index, item] of toolItems) {
-          yield outputItemDone(item, toolOutputIndex(textItem, toolItems, index));
-        }
-        if (textItem) yield outputItemDone(textItem, 0);
-        yield { type: 'response.completed', response: responseObject(responseId, model, responseOutput(textItem, toolItems)) };
-        completed = true;
-        return;
+  for await (const data of sseDataPayloads(readable)) {
+    if (data === '[DONE]') {
+      for (const [index, item] of toolItems) {
+        yield outputItemDone(item, toolOutputIndex(textItem, toolItems, index));
       }
+      if (textItem) yield outputItemDone(textItem, 0);
+      yield { type: 'response.completed', response: responseObject(responseId, model, responseOutput(textItem, toolItems)) };
+      return;
+    }
 
-      let payload;
-      try {
-        payload = JSON.parse(data);
-      } catch {
-        throw new Error('Malformed upstream SSE JSON frame.');
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      throw new Error('Malformed upstream SSE JSON frame.');
+    }
+    const delta = payload.choices?.[0]?.delta ?? {};
+    if (delta.content) {
+      if (!textItem) {
+        textItem = messageItem(responseId);
+        yield { type: 'response.output_item.added', output_index: 0, item: textItem };
+        yield { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: textItem.id, part: { type: 'output_text', text: '', annotations: [] } };
       }
-      const delta = payload.choices?.[0]?.delta ?? {};
-      if (delta.content) {
-        if (!textItem) {
-          textItem = messageItem(responseId);
-          yield { type: 'response.output_item.added', output_index: 0, item: textItem };
-          yield { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: textItem.id, part: { type: 'output_text', text: '', annotations: [] } };
-        }
-        textItem.content[0].text += delta.content;
-        yield { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: textItem.id, delta: delta.content };
+      textItem.content[0].text += delta.content;
+      yield { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: textItem.id, delta: delta.content };
+    }
+    for (const call of delta.tool_calls ?? []) {
+      const index = call.index ?? 0;
+      let item = toolItems.get(index);
+      if (!item) {
+        item = functionCallItem(call, responseId, model);
+        toolItems.set(index, item);
+        yield { type: 'response.output_item.added', output_index: toolOutputIndex(textItem, toolItems, index), item };
       }
-      for (const call of delta.tool_calls ?? []) {
-        const index = call.index ?? 0;
-        let item = toolItems.get(index);
-        if (!item) {
-          item = functionCallItem(call, responseId, model);
-          toolItems.set(index, item);
-          yield { type: 'response.output_item.added', output_index: toolOutputIndex(textItem, toolItems, index), item };
-        }
-        // The item ID is public once output_item.added has been emitted; late Chat IDs must not change it.
-        if (call.function?.name) item.name = call.function.name;
-        const argumentsDelta = call.function?.arguments;
-        if (argumentsDelta) {
-          item.arguments += argumentsDelta;
-          yield { type: 'response.function_call_arguments.delta', output_index: toolOutputIndex(textItem, toolItems, index), item_id: item.id, delta: argumentsDelta };
-        }
+      // The item ID is public once output_item.added has been emitted; late Chat IDs must not change it.
+      if (call.function?.name) item.name = call.function.name;
+      const argumentsDelta = call.function?.arguments;
+      if (argumentsDelta) {
+        item.arguments += argumentsDelta;
+        yield { type: 'response.function_call_arguments.delta', output_index: toolOutputIndex(textItem, toolItems, index), item_id: item.id, delta: argumentsDelta };
       }
     }
   }
 
-  if (!completed) {
-    throw new Error('Upstream SSE stream ended before [DONE].');
-  }
+  throw new Error('Upstream SSE stream ended before [DONE].');
 }
 
 function responseOutput(textItem, toolItems) {
