@@ -1,9 +1,8 @@
-const apiKey = process.env.IBMICA_API_KEY;
-if (!apiKey) throw new Error('IBMICA_API_KEY is not set.');
+import { chatCompletionsUrl, resolveUpstreamConfig } from '../src/upstream.mjs';
 
+const upstreamConfig = resolveUpstreamConfig();
 const model = process.env.MODEL ?? 'gpt-5.6-terra-dzus';
-const baseUrl = (process.env.IBMICA_BASE_URL ?? 'https://api.nextgen-beta.ica.ibm.com/ica/v1').replace(/\/+$/, '');
-const chatCompletionsUrl = process.env.IBMICA_CHAT_COMPLETIONS_URL ?? `${baseUrl}/chat/completions`;
+const upstreamChatCompletionsUrl = chatCompletionsUrl(upstreamConfig);
 const port = parsePort(process.env.PORT ?? '8787');
 const request = {
   model,
@@ -12,10 +11,10 @@ const request = {
 };
 
 try {
-  const direct = await fetch(chatCompletionsUrl, {
+  const direct = await fetch(upstreamChatCompletionsUrl, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${apiKey}`,
+      authorization: `Bearer ${upstreamConfig.apiKey}`,
       'content-type': 'application/json'
     },
     body: JSON.stringify(request)

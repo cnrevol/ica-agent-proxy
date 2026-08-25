@@ -30,11 +30,11 @@ npm run test:launcher
 node .\scripts\validate-live.mjs
 ```
 
-`validate-live.mjs` uses `MODEL`, `PORT`, `IBMICA_BASE_URL`, and `IBMICA_CHAT_COMPLETIONS_URL` environment variables as overrides. The process entry point requires `IBMICA_API_KEY`; it defaults the upstream base URL to `https://api.nextgen-beta.ica.ibm.com/ica/v1` and appends `/chat/completions` unless `IBMICA_CHAT_COMPLETIONS_URL` supplies an exact endpoint.
+`validate-live.mjs` uses the same upstream configuration module as the proxy entry point. The process entry point requires `IBMICA_API_KEY`. By default `src/upstream.mjs` builds `https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions` from `IBMICA_BASE_URL` defaulting to `https://api.servicesessentials.ibm.com`, `IBMICA_API_PATH` defaulting to `/v1`, and `IBMICA_CHAT_COMPLETIONS_PATH` defaulting to `/chat-models/chat/completions`. `IBMICA_CHAT_COMPLETIONS_URL` supplies a full exact endpoint and takes precedence over the composed URL.
 
 ## Architecture
 
-The proxy binds to `127.0.0.1` only. `src/index.mjs` reads environment configuration, parses the optional `--port` argument (default `8787`), and constructs the HTTP server from `src/server.mjs`.
+The proxy binds to `127.0.0.1` only. `src/index.mjs` reads upstream environment configuration through `src/upstream.mjs`, parses the optional `--port` argument (default `8787`), and constructs the HTTP server from `src/server.mjs`.
 
 `createProxyServer` in `src/server.mjs` owns routing, upstream calls, response serialization, request-size enforcement (10 MiB), and request metadata logging. It exposes:
 
@@ -54,4 +54,9 @@ The upstream protocol is always Chat Completions. Preserve the explicit compatib
 
 ## Client integration
 
-For Codex, point the provider base URL to `http://127.0.0.1:<port>/v1`; it must use the Responses protocol, not `wire_api = "chat"`. For Claude Code, set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:<port>` and configure its model environment variables to the upstream model name. See `README.md` for the exact Codex and Claude Code configuration snippets.
+Codex and Claude Code use different local protocol paths, although both are translated to the same upstream Chat Completions endpoint:
+
+- **Codex:** configure the provider base URL as `http://127.0.0.1:<port>/v1`. Codex calls `POST /v1/responses`; `src/translate.mjs` converts OpenAI Responses input to Chat Completions. Do not set `wire_api = "chat"`. When starting Codex directly rather than through `scripts/start-codex.ps1`, set `NO_PROXY` (and `no_proxy`) to include `localhost,127.0.0.1,::1`, or Codex may route the loopback request through its network proxy and fail with `403 Connect failed`. The launcher adds these addresses automatically.
+- **Claude Code:** set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:<port>` without `/v1`. Claude Code calls `POST /v1/messages`; `src/anthropic.mjs` converts Anthropic Messages input to Chat Completions. Configure all Claude model environment variables to the upstream model name.
+
+See `README.md` for the exact Codex and Claude Code configuration snippets.

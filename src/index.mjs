@@ -1,13 +1,10 @@
 import { createProxyServer } from './server.mjs';
+import { resolveUpstreamConfig } from './upstream.mjs';
 
-const apiKey = process.env.IBMICA_API_KEY;
-if (!apiKey) throw new Error('IBMICA_API_KEY is not set.');
-
+const upstreamConfig = resolveUpstreamConfig();
 const port = parsePort(process.argv.slice(2));
 const server = createProxyServer({
-  apiKey,
-  upstreamBaseUrl: process.env.IBMICA_BASE_URL ?? 'https://api.nextgen-beta.ica.ibm.com/ica/v1',
-  upstreamChatCompletionsUrl: process.env.IBMICA_CHAT_COMPLETIONS_URL,
+  ...upstreamConfig,
   log: (entry) => console.error(`[proxy] ${entry.method} ${entry.path} ${entry.status}`)
 });
 

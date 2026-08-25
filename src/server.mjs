@@ -11,6 +11,7 @@ import {
   openAiError,
   responsesRequestToChat
 } from './translate.mjs';
+import { chatCompletionsUrl } from './upstream.mjs';
 
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 
@@ -38,7 +39,7 @@ export function createProxyServer({
       if (request.method === 'POST' && pathname === '/v1/messages') {
         const body = await readJson(request);
         const chatRequest = anthropicRequestToChat(body);
-        const upstream = await fetchImpl(chatCompletionsUrl(upstreamBaseUrl, upstreamChatCompletionsUrl), {
+        const upstream = await fetchImpl(chatCompletionsUrl({ upstreamBaseUrl, upstreamChatCompletionsUrl }), {
           method: 'POST',
           headers: {
             authorization: `Bearer ${apiKey}`,
@@ -79,7 +80,7 @@ export function createProxyServer({
 
       const body = await readJson(request);
       const chatRequest = responsesRequestToChat(body);
-      const upstream = await fetchImpl(chatCompletionsUrl(upstreamBaseUrl, upstreamChatCompletionsUrl), {
+      const upstream = await fetchImpl(chatCompletionsUrl({ upstreamBaseUrl, upstreamChatCompletionsUrl }), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${apiKey}`,
@@ -234,11 +235,6 @@ function functionCallItem(call, responseId, model) {
 
 function responseObject(id, model, output, status = 'completed') {
   return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model, status, output };
-}
-
-function chatCompletionsUrl(baseUrl, exactUrl) {
-  if (exactUrl) return String(exactUrl);
-  return `${String(baseUrl ?? '').replace(/\/+$/, '')}/chat/completions`;
 }
 
 function errorBody(message, code) {

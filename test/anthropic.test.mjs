@@ -43,7 +43,7 @@ test('anthropic messages proxy posts chat completions and returns a message', as
     const result = await response.json();
     assert.equal(calls.length, 1);
     const chatRequest = JSON.parse(calls[0].init.body);
-    assert.equal(calls[0].url, 'https://upstream.test/v1/chat/completions');
+    assert.equal(calls[0].url, 'https://upstream.test/v1/chat-models/chat/completions');
     assert.equal(calls[0].init.headers.authorization, 'Bearer secret');
     assert.deepEqual(chatRequest, {
       model: 'gpt-5.6-terra-dzus',

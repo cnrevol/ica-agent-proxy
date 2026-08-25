@@ -14,6 +14,34 @@ $env:IBMICA_API_KEY = '...'
 
 Do not put the key in source files, configuration files, or command-line arguments.
 
+## Upstream configuration
+
+The upstream IBM ICA Chat Completions URL is built from one shared set of environment variables:
+
+```powershell
+$env:IBMICA_API_KEY = '...'
+$env:IBMICA_BASE_URL = 'https://api.servicesessentials.ibm.com' # optional; this is the default
+$env:IBMICA_API_PATH = '/v1'                                   # optional; this is the default
+```
+
+By default, the proxy sends upstream requests to:
+
+```text
+https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions
+```
+
+The fixed Chat Completions suffix is `/chat-models/chat/completions`. Override it only if a gateway uses a different route:
+
+```powershell
+$env:IBMICA_CHAT_COMPLETIONS_PATH = '/custom/chat/completions'
+```
+
+If a gateway requires a full exact URL, that takes precedence over `IBMICA_BASE_URL`, `IBMICA_API_PATH`, and `IBMICA_CHAT_COMPLETIONS_PATH`:
+
+```powershell
+$env:IBMICA_CHAT_COMPLETIONS_URL = 'https://gateway.example/v1/chat/completions'
+```
+
 ## Start Codex CLI through the launcher
 
 From `codex-ica-proxy`:
@@ -59,7 +87,6 @@ Start the proxy in a separate PowerShell window and keep that process running wh
 
 ```powershell
 $env:IBMICA_API_KEY = '...'
-$env:IBMICA_CHAT_COMPLETIONS_URL = 'https://api.servicesessentials.ibm.com/v1/chat/completions'
 node .\src\index.mjs --port 8787
 ```
 
@@ -78,9 +105,9 @@ Then point Claude Code at the local Anthropic-compatible proxy:
 }
 ```
 
-Claude Code calls `POST /v1/messages` on this local proxy. The proxy converts that request to Chat Completions and sends it upstream with `Authorization: Bearer $env:IBMICA_API_KEY`. If the upstream Chat Completions endpoint is not exactly `/v1/chat/completions`, set `IBMICA_CHAT_COMPLETIONS_URL` to the full URL. If only the parent base URL is needed, set `IBMICA_BASE_URL`; the proxy appends `/chat/completions`.
+Claude Code calls `POST /v1/messages` on this local proxy. The proxy converts that request to Chat Completions and sends it upstream with `Authorization: Bearer $env:IBMICA_API_KEY`. Codex and Claude Code share the same upstream proxy variables; only their local client base URLs differ.
 
-For the older ICA path where the working endpoint is:
+For the older ICA host, the same default path works when the base URL includes `/ica/v1`:
 
 ```text
 https://api.nextgen-beta.ica.ibm.com/ica/v1/chat-models/chat/completions
@@ -89,7 +116,7 @@ https://api.nextgen-beta.ica.ibm.com/ica/v1/chat-models/chat/completions
 set:
 
 ```powershell
-$env:IBMICA_CHAT_COMPLETIONS_URL = 'https://api.nextgen-beta.ica.ibm.com/ica/v1/chat-models/chat/completions'
+$env:IBMICA_BASE_URL = 'https://api.nextgen-beta.ica.ibm.com/ica/v1'
 ```
 
 ## Direct proxy use
@@ -115,7 +142,7 @@ With the proxy running on the default loopback port and `IBMICA_API_KEY` present
 node .\scripts\validate-live.mjs
 ```
 
-The validation calls IBM ICA Chat Completions directly, then calls the local Responses proxy and the local Anthropic Messages proxy with model `gpt-5.6-terra-dzus` by default. It exits successfully only when all calls return text and the proxied text includes `OK`. It prints only each HTTP status and final text length; it does not print keys, headers, or bodies. Use `IBMICA_BASE_URL`, `IBMICA_CHAT_COMPLETIONS_URL`, `MODEL`, and `PORT` environment variables to override the upstream URL, exact Chat Completions URL, model, and proxy port.
+The validation calls IBM ICA Chat Completions directly, then calls the local Responses proxy and the local Anthropic Messages proxy with model `gpt-5.6-terra-dzus` by default. It exits successfully only when all calls return text and the proxied text includes `OK`. It prints only each HTTP status and final text length; it does not print keys, headers, or bodies. Use `IBMICA_BASE_URL`, `IBMICA_API_PATH`, `IBMICA_CHAT_COMPLETIONS_PATH`, `IBMICA_CHAT_COMPLETIONS_URL`, `MODEL`, and `PORT` environment variables to override the upstream service URL, API path, Chat Completions path, exact Chat Completions URL, model, and proxy port.
 
 ### Observed validation result
 
