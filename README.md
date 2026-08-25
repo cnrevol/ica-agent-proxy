@@ -62,7 +62,6 @@ Start the proxy in a separate PowerShell window and keep that process running wh
 
 ```powershell
 $env:IBMICA_API_KEY = '...'
-$env:IBMICA_CHAT_COMPLETIONS_URL = 'https://api.servicesessentials.ibm.com/v1/chat/completions'
 node .\src\index.mjs --port 8787
 ```
 
@@ -81,7 +80,7 @@ Then point Claude Code at the local Anthropic-compatible proxy:
 }
 ```
 
-Claude Code calls `POST /v1/messages` on this local proxy. The proxy converts that request to Chat Completions and sends it upstream with `Authorization: Bearer $env:IBMICA_API_KEY`. If the upstream Chat Completions endpoint is not exactly `/v1/chat/completions`, set `IBMICA_CHAT_COMPLETIONS_URL` to the full URL. If only the parent base URL is needed, set `IBMICA_BASE_URL`; the proxy appends `/chat/completions`.
+Claude Code calls `POST /v1/messages` on this local proxy. The proxy converts that request to Chat Completions and sends it upstream with `Authorization: Bearer $env:IBMICA_API_KEY`. By default it calls `https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions`. Set `IBMICA_CHAT_COMPLETIONS_URL` to use an exact endpoint; otherwise, compose one with `IBMICA_BASE_URL`, `IBMICA_API_PATH` (default `/v1`), and `IBMICA_CHAT_COMPLETIONS_PATH` (default `/chat-models/chat/completions`).
 
 For the older ICA path where the working endpoint is:
 

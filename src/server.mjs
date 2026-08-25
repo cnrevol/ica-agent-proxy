@@ -12,6 +12,7 @@ import {
   responsesRequestToChat
 } from './translate.mjs';
 import { sseDataPayloads } from './sse.mjs';
+import { chatCompletionsUrl } from './upstream.mjs';
 
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 
@@ -19,6 +20,8 @@ export function createProxyServer({
   fetchImpl = globalThis.fetch,
   apiKey,
   upstreamBaseUrl,
+  upstreamApiPath,
+  upstreamChatCompletionsPath,
   upstreamChatCompletionsUrl,
   requestTimeoutMs = 120000,
   log = () => {}
@@ -69,7 +72,12 @@ export function createProxyServer({
         outcome = 'timeout';
         controller.abort(new Error('Upstream request timed out.'));
       }, requestTimeoutMs);
-      const upstream = await fetchImpl(chatCompletionsUrl(upstreamBaseUrl, upstreamChatCompletionsUrl), {
+      const upstream = await fetchImpl(chatCompletionsUrl({
+        upstreamBaseUrl,
+        upstreamApiPath,
+        upstreamChatCompletionsPath,
+        upstreamChatCompletionsUrl
+      }), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${apiKey}`,
@@ -282,11 +290,6 @@ function responseUsage(usage) {
   const input_tokens = usage.prompt_tokens ?? 0;
   const output_tokens = usage.completion_tokens ?? 0;
   return { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens };
-}
-
-function chatCompletionsUrl(baseUrl, exactUrl) {
-  if (exactUrl) return String(exactUrl);
-  return `${String(baseUrl ?? '').replace(/\/+$/, '')}/chat/completions`;
 }
 
 function errorBody(message, code) {

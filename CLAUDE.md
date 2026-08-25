@@ -31,7 +31,7 @@ npm run test:launcher
 node .\scripts\validate-live.mjs
 ```
 
-`validate-live.mjs` uses `MODEL`, `PORT`, `IBMICA_BASE_URL`, and `IBMICA_CHAT_COMPLETIONS_URL` environment variables as overrides. The process entry point requires `IBMICA_API_KEY`; it defaults the upstream base URL to `https://api.nextgen-beta.ica.ibm.com/ica/v1` and appends `/chat/completions` unless `IBMICA_CHAT_COMPLETIONS_URL` supplies an exact endpoint. `IBMICA_REQUEST_TIMEOUT_MS` is optional and defaults to `120000`; it must be a positive safe integer or startup fails.
+`validate-live.mjs` uses the same upstream configuration module as the proxy entry point. The process entry point requires `IBMICA_API_KEY`. By default `src/upstream.mjs` builds `https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions` from `IBMICA_BASE_URL` (default `https://api.servicesessentials.ibm.com`), `IBMICA_API_PATH` (default `/v1`), and `IBMICA_CHAT_COMPLETIONS_PATH` (default `/chat-models/chat/completions`). `IBMICA_CHAT_COMPLETIONS_URL` supplies a full exact endpoint and takes precedence. `IBMICA_REQUEST_TIMEOUT_MS` is optional and defaults to `120000`; it must be a positive safe integer or startup fails.
 
 ## Architecture
 

@@ -16,11 +16,26 @@ export function resolveUpstreamConfig(env) {
   const apiKey = env.IBMICA_API_KEY;
   if (!apiKey) throw new Error('IBMICA_API_KEY is not set.');
 
-  const upstreamBaseUrl = env.IBMICA_BASE_URL ?? 'https://api.nextgen-beta.ica.ibm.com/ica/v1';
   return {
     apiKey,
-    upstreamBaseUrl,
+    upstreamBaseUrl: env.IBMICA_BASE_URL ?? 'https://api.servicesessentials.ibm.com',
+    upstreamApiPath: env.IBMICA_API_PATH ?? '/v1',
+    upstreamChatCompletionsPath: env.IBMICA_CHAT_COMPLETIONS_PATH ?? '/chat-models/chat/completions',
     upstreamChatCompletionsUrl: env.IBMICA_CHAT_COMPLETIONS_URL,
     requestTimeoutMs: resolveRequestTimeoutMs(env.IBMICA_REQUEST_TIMEOUT_MS)
   };
+}
+
+export function chatCompletionsUrl({
+  upstreamBaseUrl,
+  upstreamApiPath = '',
+  upstreamChatCompletionsPath = '/chat/completions',
+  upstreamChatCompletionsUrl
+}) {
+  if (upstreamChatCompletionsUrl) return String(upstreamChatCompletionsUrl);
+  return [
+    String(upstreamBaseUrl).replace(/\/+$/, ''),
+    String(upstreamApiPath).replace(/^\/+|\/+$/g, ''),
+    String(upstreamChatCompletionsPath).replace(/^\/+|\/+$/g, '')
+  ].filter(Boolean).join('/');
 }
