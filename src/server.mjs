@@ -11,6 +11,7 @@ import {
   openAiError,
   responsesRequestToChat
 } from './translate.mjs';
+import { sseDataPayloads } from './sse.mjs';
 import { chatCompletionsUrl } from './upstream.mjs';
 
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
@@ -19,14 +20,33 @@ export function createProxyServer({
   fetchImpl = globalThis.fetch,
   apiKey,
   upstreamBaseUrl,
+  upstreamApiPath,
+  upstreamChatCompletionsPath,
   upstreamChatCompletionsUrl,
+  requestTimeoutMs = 120000,
   log = () => {}
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
 
   return createServer(async (request, response) => {
+    const startedAt = performance.now();
     const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+    const controller = new AbortController();
+    let outcome = 'completed';
+    let timeout;
     let status = 500;
+    let upstreamStatus;
+    let upstreamRequestId;
+    const clientAborted = () => {
+      if (!response.writableEnded) {
+        outcome = 'client_abort';
+        controller.abort();
+      }
+    };
+    request.once('aborted', clientAborted);
+    response.once('close', clientAborted);
+    const clientDisconnected = () => outcome === 'client_abort' || response.destroyed || response.writableEnded;
+
     try {
       if (request.method === 'GET' && pathname === '/health') {
         status = 200;
@@ -36,103 +56,136 @@ export function createProxyServer({
         status = 200;
         return json(response, status, { object: 'list', data: [], models: [] });
       }
-      if (request.method === 'POST' && pathname === '/v1/messages') {
-        const body = await readJson(request);
-        const chatRequest = anthropicRequestToChat(body);
-        const upstream = await fetchImpl(chatCompletionsUrl({ upstreamBaseUrl, upstreamChatCompletionsUrl }), {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            'content-type': 'application/json',
-            accept: chatRequest.stream ? 'text/event-stream' : 'application/json'
-          },
-          body: JSON.stringify(chatRequest)
-        });
-
-        if (!upstream.ok) {
-          status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
-          return json(response, status, anthropicError('Upstream request failed'));
-        }
-
-        const messageId = `msg_${randomUUID().replaceAll('-', '')}`;
-        if (chatRequest.stream) {
-          status = 200;
-          response.writeHead(status, {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-cache',
-            connection: 'keep-alive'
-          });
-          for await (const event of chatSseToAnthropicEvents(upstream.body, messageId, chatRequest.model)) {
-            response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-          }
-          response.end();
-          return;
-        }
-
-        const completion = await upstream.json();
-        status = 200;
-        return json(response, status, chatCompletionToAnthropicMessage(completion, messageId, chatRequest.model));
-      }
-      if (request.method !== 'POST' || pathname !== '/v1/responses') {
+      if (request.method !== 'POST' || !['/v1/messages', '/v1/responses'].includes(pathname)) {
         status = 404;
         return json(response, status, errorBody('Not found', 'not_found'));
       }
 
-      const body = await readJson(request);
-      const chatRequest = responsesRequestToChat(body);
-      const upstream = await fetchImpl(chatCompletionsUrl({ upstreamBaseUrl, upstreamChatCompletionsUrl }), {
+      const anthropic = pathname === '/v1/messages';
+      const body = await readJson(request, anthropic);
+      const translatedRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
+      const chatRequest = {
+        ...translatedRequest,
+        ...(translatedRequest.stream ? { stream_options: { include_usage: true } } : {})
+      };
+      timeout = setTimeout(() => {
+        outcome = 'timeout';
+        controller.abort(new Error('Upstream request timed out.'));
+      }, requestTimeoutMs);
+      const upstream = await fetchImpl(chatCompletionsUrl({
+        upstreamBaseUrl,
+        upstreamApiPath,
+        upstreamChatCompletionsPath,
+        upstreamChatCompletionsUrl
+      }), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json',
           accept: chatRequest.stream ? 'text/event-stream' : 'application/json'
         },
-        body: JSON.stringify(chatRequest)
+        body: JSON.stringify(chatRequest),
+        signal: controller.signal
       });
+      upstreamStatus = upstream.status;
+      upstreamRequestId = upstream.headers.get('x-request-id') ?? undefined;
 
       if (!upstream.ok) {
+        outcome = 'upstream_error';
         status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
-        return json(response, status, errorBody('Upstream request failed', 'upstream_error'));
+        if (!clientDisconnected()) {
+          json(response, status, anthropic ? anthropicError('Upstream request failed') : errorBody('Upstream request failed', 'upstream_error'));
+        }
+        return;
       }
 
-      const responseId = `resp_${randomUUID().replaceAll('-', '')}`;
+      const id = `${anthropic ? 'msg' : 'resp'}_${randomUUID().replaceAll('-', '')}`;
       if (chatRequest.stream) {
         status = 200;
+        if (clientDisconnected()) return;
         response.writeHead(status, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
           connection: 'keep-alive'
         });
-        for await (const event of chatSseToResponseEvents(upstream.body, responseId, chatRequest.model)) {
+        const events = anthropic
+          ? chatSseToAnthropicEvents(upstream.body, id, chatRequest.model)
+          : chatSseToResponseEvents(upstream.body, id, chatRequest.model);
+        const iterator = events[Symbol.asyncIterator]();
+        while (true) {
+          const { done, value: event } = await nextStreamEvent(iterator, controller.signal);
+          if (done) break;
+          if (clientDisconnected()) return;
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         }
-        response.end();
+        if (!clientDisconnected()) response.end();
         return;
       }
 
       const completion = await upstream.json();
-      const output = chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, responseId, chatRequest.model);
       status = 200;
-      return json(response, status, responseObject(responseId, chatRequest.model, output));
+      if (!clientDisconnected()) {
+        json(response, status, anthropic
+          ? chatCompletionToAnthropicMessage(completion, id, chatRequest.model)
+          : responseObject(
+            id,
+            chatRequest.model,
+            chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model),
+            'completed',
+            responseUsage(completion.usage)
+          ));
+      }
+      return;
     } catch (error) {
+      if (outcome === 'client_abort') return;
+      if (outcome === 'timeout') {
+        status = 504;
+        const body = pathname === '/v1/messages'
+          ? anthropicError('Upstream request timed out.', 'timeout_error')
+          : errorBody('Upstream request timed out.', 'timeout');
+        if (response.headersSent) {
+          if (!clientDisconnected()) {
+            response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
+            response.end();
+          }
+          return;
+        }
+        if (!clientDisconnected()) json(response, status, body);
+        return;
+      }
       if (response.headersSent) {
         status = 502;
+        outcome = 'proxy_error';
         const body = pathname === '/v1/messages'
           ? anthropicError('Upstream stream failed')
           : errorBody('Upstream stream failed', 'upstream_stream_error');
-        response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
-        response.end();
+        if (!clientDisconnected()) {
+          response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
+          response.end();
+        }
         return;
       }
-      status = error.status ?? (error instanceof SyntaxError ? 400 : 500);
+      status = error.status ?? (error instanceof SyntaxError ? 400 : 502);
+      if (!(error instanceof SyntaxError) && !error.status) outcome = 'upstream_error';
       const body = error.body ?? errorBody(
-        error instanceof SyntaxError ? 'Invalid JSON request body' : 'Internal proxy error',
-        error instanceof SyntaxError ? 'invalid_json' : 'proxy_error'
+        error instanceof SyntaxError ? 'Invalid JSON request body' : 'Upstream request failed',
+        error instanceof SyntaxError ? 'invalid_json' : 'upstream_error'
       );
-      return json(response, status, body);
+      if (!clientDisconnected()) json(response, status, body);
+      return;
     } finally {
-      // Deliberately excludes headers and bodies because they may contain credentials or sensitive data.
-      log({ method: request.method, path: pathname, status });
+      clearTimeout(timeout);
+      request.removeListener('aborted', clientAborted);
+      response.removeListener('close', clientAborted);
+      log({
+        method: request.method,
+        path: pathname,
+        status,
+        durationMs: Math.round(performance.now() - startedAt),
+        outcome,
+        ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
+        ...(upstreamRequestId === undefined ? {} : { upstreamRequestId })
+      });
     }
   });
 }
@@ -140,71 +193,73 @@ export function createProxyServer({
 export async function* chatSseToResponseEvents(readable, responseId, model) {
   if (!readable) throw new Error('Upstream stream has no body.');
 
-  const decoder = new TextDecoder();
-  let buffer = '';
   let textItem;
+  let usage;
   const toolItems = new Map();
-  let completed = false;
 
   yield { type: 'response.created', response: responseObject(responseId, model, [], 'in_progress') };
 
-  for await (const chunk of readable) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    let boundary;
-    while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const separator = buffer.match(/\r?\n\r?\n/)[0];
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + separator.length);
-      const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
-      if (!data) continue;
-      if (data === '[DONE]') {
-        for (const [index, item] of toolItems) {
-          yield outputItemDone(item, toolOutputIndex(textItem, toolItems, index));
-        }
-        if (textItem) yield outputItemDone(textItem, 0);
-        yield { type: 'response.completed', response: responseObject(responseId, model, responseOutput(textItem, toolItems)) };
-        completed = true;
-        return;
+  for await (const data of sseDataPayloads(readable)) {
+    if (data === '[DONE]') {
+      for (const [index, item] of toolItems) {
+        yield outputItemDone(item, toolOutputIndex(textItem, toolItems, index));
       }
+      if (textItem) yield outputItemDone(textItem, 0);
+      yield {
+        type: 'response.completed',
+        response: responseObject(responseId, model, responseOutput(textItem, toolItems), 'completed', responseUsage(usage))
+      };
+      return;
+    }
 
-      let payload;
-      try {
-        payload = JSON.parse(data);
-      } catch {
-        throw new Error('Malformed upstream SSE JSON frame.');
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      throw new Error('Malformed upstream SSE JSON frame.');
+    }
+    if (payload.usage) usage = payload.usage;
+    const delta = payload.choices?.[0]?.delta ?? {};
+    if (delta.content) {
+      if (!textItem) {
+        textItem = messageItem(responseId);
+        yield { type: 'response.output_item.added', output_index: 0, item: textItem };
+        yield { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: textItem.id, part: { type: 'output_text', text: '', annotations: [] } };
       }
-      const delta = payload.choices?.[0]?.delta ?? {};
-      if (delta.content) {
-        if (!textItem) {
-          textItem = messageItem(responseId);
-          yield { type: 'response.output_item.added', output_index: 0, item: textItem };
-          yield { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: textItem.id, part: { type: 'output_text', text: '', annotations: [] } };
-        }
-        textItem.content[0].text += delta.content;
-        yield { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: textItem.id, delta: delta.content };
+      textItem.content[0].text += delta.content;
+      yield { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: textItem.id, delta: delta.content };
+    }
+    for (const call of delta.tool_calls ?? []) {
+      const index = call.index ?? 0;
+      let item = toolItems.get(index);
+      if (!item) {
+        item = functionCallItem(call, responseId, model);
+        toolItems.set(index, item);
+        yield { type: 'response.output_item.added', output_index: toolOutputIndex(textItem, toolItems, index), item };
       }
-      for (const call of delta.tool_calls ?? []) {
-        const index = call.index ?? 0;
-        let item = toolItems.get(index);
-        if (!item) {
-          item = functionCallItem(call, responseId, model);
-          toolItems.set(index, item);
-          yield { type: 'response.output_item.added', output_index: toolOutputIndex(textItem, toolItems, index), item };
-        }
-        // The item ID is public once output_item.added has been emitted; late Chat IDs must not change it.
-        if (call.function?.name) item.name = call.function.name;
-        const argumentsDelta = call.function?.arguments;
-        if (argumentsDelta) {
-          item.arguments += argumentsDelta;
-          yield { type: 'response.function_call_arguments.delta', output_index: toolOutputIndex(textItem, toolItems, index), item_id: item.id, delta: argumentsDelta };
-        }
+      // The item ID is public once output_item.added has been emitted; late Chat IDs must not change it.
+      if (call.function?.name) item.name = call.function.name;
+      const argumentsDelta = call.function?.arguments;
+      if (argumentsDelta) {
+        item.arguments += argumentsDelta;
+        yield { type: 'response.function_call_arguments.delta', output_index: toolOutputIndex(textItem, toolItems, index), item_id: item.id, delta: argumentsDelta };
       }
     }
   }
 
-  if (!completed) {
-    throw new Error('Upstream SSE stream ended before [DONE].');
-  }
+  throw new Error('Upstream SSE stream ended before [DONE].');
+}
+
+function nextStreamEvent(iterator, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+
+  let abort;
+  const aborted = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  return Promise.race([iterator.next(), aborted])
+    .finally(() => signal.removeEventListener('abort', abort));
 }
 
 function responseOutput(textItem, toolItems) {
@@ -233,8 +288,23 @@ function functionCallItem(call, responseId, model) {
   return { id, type: 'function_call', status: 'in_progress', call_id: id, name: call.function?.name ?? '', arguments: '', model };
 }
 
-function responseObject(id, model, output, status = 'completed') {
-  return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model, status, output };
+function responseObject(id, model, output, status = 'completed', usage) {
+  return {
+    id,
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    model,
+    status,
+    output,
+    ...(usage === undefined ? {} : { usage })
+  };
+}
+
+function responseUsage(usage) {
+  if (!usage) return undefined;
+  const input_tokens = usage.prompt_tokens ?? 0;
+  const output_tokens = usage.completion_tokens ?? 0;
+  return { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens };
 }
 
 function errorBody(message, code) {
@@ -246,19 +316,37 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function readJson(request) {
+async function readJson(request, anthropic) {
   let size = 0;
+  let tooLarge = false;
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
     if (size > MAX_REQUEST_BYTES) {
-      const { status, body } = openAiError(413, 'Request body is too large.', 'request_too_large');
-      const error = new Error(body.error.message);
-      error.status = status;
-      error.body = body;
-      throw error;
+      tooLarge = true;
+    } else {
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (tooLarge) {
+    throw requestBodyError(anthropic, 413, 'Request body is too large.', 'request_too_large');
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw requestBodyError(anthropic, 400, 'Invalid JSON request body', 'invalid_json');
+    }
+    throw error;
+  }
+}
+
+function requestBodyError(anthropic, status, message, code) {
+  const body = anthropic
+    ? anthropicError(message, 'invalid_request_error')
+    : errorBody(message, code);
+  const error = new Error(message);
+  error.status = status;
+  error.body = body;
+  return error;
 }

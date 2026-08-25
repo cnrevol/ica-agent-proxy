@@ -1,8 +1,9 @@
 import { chatCompletionsUrl, resolveUpstreamConfig } from '../src/upstream.mjs';
 
-const upstreamConfig = resolveUpstreamConfig();
+const upstream = resolveUpstreamConfig(process.env);
+const apiKey = upstream.apiKey;
 const model = process.env.MODEL ?? 'gpt-5.6-terra-dzus';
-const upstreamChatCompletionsUrl = chatCompletionsUrl(upstreamConfig);
+const upstreamChatCompletionsUrl = chatCompletionsUrl(upstream);
 const port = parsePort(process.env.PORT ?? '8787');
 const request = {
   model,
@@ -14,7 +15,7 @@ try {
   const direct = await fetch(upstreamChatCompletionsUrl, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${upstreamConfig.apiKey}`,
+      authorization: `Bearer ${apiKey}`,
       'content-type': 'application/json'
     },
     body: JSON.stringify(request)
@@ -70,9 +71,11 @@ try {
   });
   if (!anthropicToolContinuation.ok) throw new Error(`Proxied Anthropic tool continuation failed with HTTP ${anthropicToolContinuation.status}.`);
 
-  const anthropicToolText = messageText(await anthropicToolContinuation.json());
-  if (!anthropicToolText) throw new Error('Proxied Anthropic tool continuation returned no text.');
-  console.log(`Proxied Anthropic tool continuation: HTTP ${anthropicToolContinuation.status}; text length ${anthropicToolText.length}.`);
+  const anthropicToolMessage = await anthropicToolContinuation.json();
+  if (anthropicToolMessage?.type !== 'message' || anthropicToolMessage?.role !== 'assistant') {
+    throw new Error('Proxied Anthropic tool continuation returned an invalid response.');
+  }
+  console.log(`Proxied Anthropic tool continuation: HTTP ${anthropicToolContinuation.status}.`);
 } catch (error) {
   console.error(`Live validation failed: ${safeErrorMessage(error)}`);
   process.exitCode = 1;

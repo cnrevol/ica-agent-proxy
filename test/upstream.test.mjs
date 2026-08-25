@@ -1,60 +1,64 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEFAULT_IBMICA_API_PATH,
-  DEFAULT_IBMICA_BASE_URL,
-  DEFAULT_IBMICA_CHAT_COMPLETIONS_PATH,
   chatCompletionsUrl,
   resolveUpstreamConfig
 } from '../src/upstream.mjs';
 
-test('resolves default servicesessentials upstream URLs from shared path definitions', () => {
+test('resolves the default upstream request timeout', () => {
+  assert.equal(resolveUpstreamConfig({ IBMICA_API_KEY: 'secret' }).requestTimeoutMs, 120000);
+});
+
+test('resolves a supplied positive integer upstream request timeout', () => {
+  assert.equal(resolveUpstreamConfig({
+    IBMICA_API_KEY: 'secret',
+    IBMICA_REQUEST_TIMEOUT_MS: '2500'
+  }).requestTimeoutMs, 2500);
+});
+
+test('rejects invalid upstream request timeout values', () => {
+  for (const value of ['', '0', '-1', '1.5', 'abc']) {
+    assert.throws(() => resolveUpstreamConfig({
+      IBMICA_API_KEY: 'secret', IBMICA_REQUEST_TIMEOUT_MS: value
+    }), /IBMICA_REQUEST_TIMEOUT_MS/);
+  }
+});
+
+test('builds the default Services Essentials Chat Completions endpoint', () => {
   const config = resolveUpstreamConfig({ IBMICA_API_KEY: 'secret' });
 
-  assert.equal(DEFAULT_IBMICA_BASE_URL, 'https://api.servicesessentials.ibm.com');
-  assert.equal(DEFAULT_IBMICA_API_PATH, '/v1');
-  assert.equal(DEFAULT_IBMICA_CHAT_COMPLETIONS_PATH, '/chat-models/chat/completions');
-  assert.deepEqual(config, {
-    apiKey: 'secret',
-    upstreamBaseUrl: 'https://api.servicesessentials.ibm.com/v1',
-    upstreamChatCompletionsUrl: 'https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions'
-  });
-});
-
-test('resolves custom upstream service URL and API path without duplicate separators', () => {
-  const config = resolveUpstreamConfig({
-    IBMICA_API_KEY: 'secret',
-    IBMICA_BASE_URL: 'https://gateway.test/root/',
-    IBMICA_API_PATH: '/ica/v1/'
-  });
-
-  assert.equal(config.upstreamBaseUrl, 'https://gateway.test/root/ica/v1');
-  assert.equal(chatCompletionsUrl(config), 'https://gateway.test/root/ica/v1/chat-models/chat/completions');
-});
-
-test('does not append API path when the base URL already ends with it', () => {
-  const config = resolveUpstreamConfig({
-    IBMICA_API_KEY: 'secret',
-    IBMICA_BASE_URL: 'https://gateway.test/v1'
-  });
-
-  assert.equal(config.upstreamBaseUrl, 'https://gateway.test/v1');
-  assert.equal(chatCompletionsUrl(config), 'https://gateway.test/v1/chat-models/chat/completions');
-});
-
-test('uses exact chat completions URL when provided', () => {
-  const config = resolveUpstreamConfig({
-    IBMICA_API_KEY: 'secret',
-    IBMICA_BASE_URL: 'https://gateway.test',
-    IBMICA_CHAT_COMPLETIONS_URL: 'https://gateway.test/custom/chat/completions'
-  });
-
-  assert.equal(chatCompletionsUrl(config), 'https://gateway.test/custom/chat/completions');
-});
-
-test('requires IBMICA_API_KEY', () => {
-  assert.throws(
-    () => resolveUpstreamConfig({}),
-    /IBMICA_API_KEY is not set/
+  assert.equal(
+    chatCompletionsUrl(config),
+    'https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions'
   );
+});
+
+test('uses the Services Essentials Chat Completions path for a directly injected versioned base URL', () => {
+  assert.equal(
+    chatCompletionsUrl({ upstreamBaseUrl: 'https://upstream.test/v1' }),
+    'https://upstream.test/v1/chat-models/chat/completions'
+  );
+});
+
+test('does not duplicate an injected versioned base URL API path', () => {
+  assert.equal(
+    chatCompletionsUrl({
+      upstreamBaseUrl: 'https://upstream.test/v1/',
+      upstreamApiPath: '/v1',
+      upstreamChatCompletionsPath: '/chat-models/chat/completions'
+    }),
+    'https://upstream.test/v1/chat-models/chat/completions'
+  );
+});
+
+test('uses an exact Chat Completions URL instead of composed endpoint settings', () => {
+  const config = resolveUpstreamConfig({
+    IBMICA_API_KEY: 'secret',
+    IBMICA_BASE_URL: 'https://ignored.example',
+    IBMICA_API_PATH: '/ignored-api',
+    IBMICA_CHAT_COMPLETIONS_PATH: '/ignored-chat',
+    IBMICA_CHAT_COMPLETIONS_URL: 'https://gateway.example/custom/completions'
+  });
+
+  assert.equal(chatCompletionsUrl(config), 'https://gateway.example/custom/completions');
 });

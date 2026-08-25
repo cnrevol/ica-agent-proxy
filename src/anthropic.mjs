@@ -1,21 +1,22 @@
-const OBSERVATION_HISTORY_SYSTEM_PROMPT = 'Observation blocks summarize previous local actions and results. Treat them as conversation context only. Do not reproduce Observation markup or write fake tool/function-call syntax. If another action is needed, use the available tool interface.';
+import { sseDataPayloads } from './sse.mjs';
 
 export function anthropicRequestToChat(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw compatibilityError('Anthropic request must be an object.');
+  }
+  if (!Array.isArray(request.messages)) {
+    throw compatibilityError('Anthropic messages must be an array.');
+  }
+
   const convertedMessages = [];
-  let hasObservationHistory = false;
-  for (const message of request.messages ?? []) {
-    if (hasToolHistory(message)) hasObservationHistory = true;
+  for (const message of request.messages) {
     convertedMessages.push(...anthropicMessageToChat(message));
   }
 
   const messages = [];
   const system = anthropicText(request.system);
-  if (system && hasObservationHistory) {
-    messages.push({ role: 'system', content: `${system}\n\n${OBSERVATION_HISTORY_SYSTEM_PROMPT}` });
-  } else if (system) {
+  if (system) {
     messages.push({ role: 'system', content: system });
-  } else if (hasObservationHistory) {
-    messages.push({ role: 'system', content: OBSERVATION_HISTORY_SYSTEM_PROMPT });
   }
   messages.push(...convertedMessages);
 
@@ -77,79 +78,73 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
   };
   yield { type: 'message_start', message };
 
-  const decoder = new TextDecoder();
-  let buffer = '';
   let textBlockOpen = false;
+  let usage;
   const toolBlocks = new Map();
 
-  for await (const chunk of readable) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-    let boundary;
-    while ((boundary = buffer.search(/\r?\n\r?\n/)) !== -1) {
-      const separator = buffer.match(/\r?\n\r?\n/)[0];
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + separator.length);
-      const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
-      if (!data) continue;
+  for await (const data of sseDataPayloads(readable)) {
+    if (data === '[DONE]') {
+      if (textBlockOpen) yield { type: 'content_block_stop', index: 0 };
+      for (const [, block] of toolBlocks) {
+        yield { type: 'content_block_stop', index: block.outputIndex };
+      }
+      yield {
+        type: 'message_delta',
+        delta: { stop_reason: toolBlocks.size > 0 ? 'tool_use' : 'end_turn', stop_sequence: null },
+        usage: anthropicOutputUsage(usage)
+      };
+      yield { type: 'message_stop' };
+      return;
+    }
 
-      if (data === '[DONE]') {
-        if (textBlockOpen) yield { type: 'content_block_stop', index: 0 };
-        for (const [index, block] of toolBlocks) {
-          yield { type: 'content_block_stop', index: block.outputIndex };
-        }
-        yield {
-          type: 'message_delta',
-          delta: { stop_reason: toolBlocks.size > 0 ? 'tool_use' : 'end_turn', stop_sequence: null },
-          usage: { output_tokens: 0 }
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      throw new Error('Malformed upstream SSE JSON frame.');
+    }
+
+    if (payload.usage) usage = payload.usage;
+    const delta = payload.choices?.[0]?.delta ?? {};
+    if (delta.content) {
+      if (!textBlockOpen) {
+        textBlockOpen = true;
+        yield { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } };
+      }
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta.content } };
+    }
+
+    for (const call of delta.tool_calls ?? []) {
+      const rawIndex = call.index ?? 0;
+      let block = toolBlocks.get(rawIndex);
+      if (!block) {
+        block = {
+          outputIndex: (textBlockOpen ? 1 : 0) + toolBlocks.size,
+          id: call.id ?? `toolu_${messageId}_${rawIndex}`,
+          name: call.function?.name ?? ''
         };
-        yield { type: 'message_stop' };
-        return;
+        toolBlocks.set(rawIndex, block);
+        yield {
+          type: 'content_block_start',
+          index: block.outputIndex,
+          content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} }
+        };
       }
-
-      let payload;
-      try {
-        payload = JSON.parse(data);
-      } catch {
-        throw new Error('Malformed upstream SSE JSON frame.');
-      }
-
-      const delta = payload.choices?.[0]?.delta ?? {};
-      if (delta.content) {
-        if (!textBlockOpen) {
-          textBlockOpen = true;
-          yield { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } };
-        }
-        yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta.content } };
-      }
-
-      for (const call of delta.tool_calls ?? []) {
-        const rawIndex = call.index ?? 0;
-        let block = toolBlocks.get(rawIndex);
-        if (!block) {
-          block = {
-            outputIndex: (textBlockOpen ? 1 : 0) + toolBlocks.size,
-            id: call.id ?? `toolu_${messageId}_${rawIndex}`,
-            name: call.function?.name ?? ''
-          };
-          toolBlocks.set(rawIndex, block);
-          yield {
-            type: 'content_block_start',
-            index: block.outputIndex,
-            content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} }
-          };
-        }
-        if (call.function?.arguments) {
-          yield {
-            type: 'content_block_delta',
-            index: block.outputIndex,
-            delta: { type: 'input_json_delta', partial_json: call.function.arguments }
-          };
-        }
+      if (call.function?.arguments) {
+        yield {
+          type: 'content_block_delta',
+          index: block.outputIndex,
+          delta: { type: 'input_json_delta', partial_json: call.function.arguments }
+        };
       }
     }
   }
 
   throw new Error('Upstream SSE stream ended before [DONE].');
+}
+
+function anthropicOutputUsage(usage) {
+  return { output_tokens: usage?.completion_tokens ?? 0 };
 }
 
 export function anthropicError(message, type = 'api_error') {
@@ -160,32 +155,69 @@ export function anthropicError(message, type = 'api_error') {
 }
 
 function anthropicMessageToChat(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    throw compatibilityError('Anthropic messages must be objects.');
+  }
   if (!['user', 'assistant'].includes(message.role)) {
     throw compatibilityError(`Unsupported Anthropic message role: ${message.role}.`);
   }
 
   if (!Array.isArray(message.content)) {
+    if (message.content !== undefined && typeof message.content !== 'string') {
+      throw compatibilityError('Anthropic message content must be a string or an array of content blocks.');
+    }
     return [{ role: message.role, content: message.content ?? '' }];
+  }
+
+  for (const part of message.content) {
+    if (!part || typeof part !== 'object') {
+      throw compatibilityError('Anthropic message content blocks must be objects.');
+    }
+    if (!['text', 'tool_use', 'tool_result'].includes(part.type)) {
+      throw compatibilityError(`Unsupported Anthropic message content block type: ${part.type}.`);
+    }
+    if (part.type === 'text' && typeof part.text !== 'string') {
+      throw compatibilityError('Anthropic text content must be a string.');
+    }
   }
 
   const text = message.content
     .filter((part) => part.type === 'text')
-    .map((part) => part.text ?? '')
+    .map((part) => part.text)
     .join('');
   const toolUses = message.content.filter((part) => part.type === 'tool_use');
   const toolResults = message.content.filter((part) => part.type === 'tool_result');
 
+  if (message.role === 'assistant' && toolResults.length > 0) {
+    throw compatibilityError('Anthropic assistant messages cannot contain tool_result content.');
+  }
+  if (message.role === 'user' && toolUses.length > 0) {
+    throw compatibilityError('Anthropic user messages cannot contain tool_use content.');
+  }
+
   const converted = [];
   if (message.role === 'assistant' && toolUses.length > 0) {
-    converted.push({ role: 'assistant', content: [text, ...toolUses.map(toolUseText)].filter(Boolean).join('\n') });
+    converted.push({
+      role: 'assistant',
+      content: text || null,
+      tool_calls: toolUses.map((part) => ({
+        id: requiredString(part.id, 'tool_use id'),
+        type: 'function',
+        function: {
+          name: requiredString(part.name, 'tool_use name'),
+          arguments: JSON.stringify(part.input ?? {})
+        }
+      }))
+    });
   } else if (text || toolResults.length === 0) {
     converted.push({ role: message.role, content: text });
   }
 
   for (const part of toolResults) {
     converted.push({
-      role: 'user',
-      content: toolResultText(part)
+      role: 'tool',
+      tool_call_id: requiredString(part.tool_use_id, 'tool_result tool_use_id'),
+      content: toolResultContent(part.content)
     });
   }
 
@@ -203,27 +235,19 @@ function anthropicToolToChat(tool) {
   };
 }
 
-function hasToolHistory(message) {
-  return Array.isArray(message.content) && message.content.some((part) => part.type === 'tool_use' || part.type === 'tool_result');
+function requiredString(value, field) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw compatibilityError(`Anthropic ${field} must be a non-empty string.`);
+  }
+  return value;
 }
 
-function toolUseText(part) {
-  return [
-    '[Observation]',
-    `Assistant requested local action: ${part.name ?? ''}`,
-    `Request id: ${part.id ?? ''}`,
-    `Input: ${JSON.stringify(part.input ?? {})}`,
-    '[/Observation]'
-  ].join('\n');
-}
-
-function toolResultText(part) {
-  return [
-    '[Observation]',
-    `Local action result for request ${part.tool_use_id ?? ''}:`,
-    anthropicText(part.content),
-    '[/Observation]'
-  ].join('\n');
+function toolResultContent(value) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value) || value.some((part) => !part || part.type !== 'text' || typeof part.text !== 'string')) {
+    throw compatibilityError('Anthropic tool_result content must be text.');
+  }
+  return value.map((part) => part.text).join('');
 }
 
 function anthropicText(value) {
