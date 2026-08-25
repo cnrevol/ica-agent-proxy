@@ -270,6 +270,65 @@ test('client disconnect aborts the pending upstream request', async () => {
   }
 });
 
+test('client disconnect prevents further writes from an abort-ignoring upstream stream', async () => {
+  let releaseUpstream;
+  let upstreamAborted;
+  let upstreamYieldedAfterAbort;
+  const release = new Promise((resolve) => { releaseUpstream = resolve; });
+  const aborted = new Promise((resolve) => { upstreamAborted = resolve; });
+  const yieldedAfterAbort = new Promise((resolve) => { upstreamYieldedAfterAbort = resolve; });
+  const outputOperations = [];
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async (_url, init) => {
+      init.signal.addEventListener('abort', upstreamAborted, { once: true });
+      return new Response(Readable.from((async function* () {
+        yield 'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n';
+        await release;
+        upstreamYieldedAfterAbort();
+        yield 'data: {"choices":[{"delta":{"content":" again"}}]}\n\n';
+        yield 'data: [DONE]\n\n';
+      })()));
+    }
+  });
+  server.on('request', (_request, response) => {
+    const write = response.write.bind(response);
+    const end = response.end.bind(response);
+    response.write = (chunk, ...args) => {
+      outputOperations.push({ type: 'write', chunk: String(chunk) });
+      return write(chunk, ...args);
+    };
+    response.end = (chunk, ...args) => {
+      outputOperations.push({ type: 'end', chunk: chunk === undefined ? undefined : String(chunk) });
+      return end(chunk, ...args);
+    };
+  });
+  await listen(server);
+  try {
+    const { request } = await import('node:http');
+    const firstData = new Promise((resolve) => {
+      const client = request({
+        host: '127.0.0.1', port: server.address().port, path: '/v1/responses', method: 'POST',
+        headers: { 'content-type': 'application/json' }
+      }, (response) => response.once('data', () => {
+        client.destroy();
+        resolve();
+      }));
+      client.on('error', () => {});
+      client.end(JSON.stringify({ model: 'm', input: 'Hi', stream: true }));
+    });
+    await firstData;
+    await aborted;
+    const operationsBeforeRelease = outputOperations.length;
+    releaseUpstream();
+    await yieldedAfterAbort;
+    assert.equal(outputOperations.length, operationsBeforeRelease);
+  } finally {
+    releaseUpstream();
+    await close(server);
+  }
+});
+
 test('upstream deadline returns OpenAI 504 error before response headers', async () => {
   const server = createProxyServer({
     apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log() {},

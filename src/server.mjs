@@ -39,6 +39,7 @@ export function createProxyServer({
     };
     request.once('aborted', clientAborted);
     response.once('close', clientAborted);
+    const clientDisconnected = () => outcome === 'client_abort' || response.destroyed || response.writableEnded;
 
     try {
       if (request.method === 'GET' && pathname === '/health') {
@@ -74,12 +75,16 @@ export function createProxyServer({
 
       if (!upstream.ok) {
         status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
-        return json(response, status, anthropic ? anthropicError('Upstream request failed') : errorBody('Upstream request failed', 'upstream_error'));
+        if (!clientDisconnected()) {
+          json(response, status, anthropic ? anthropicError('Upstream request failed') : errorBody('Upstream request failed', 'upstream_error'));
+        }
+        return;
       }
 
       const id = `${anthropic ? 'msg' : 'resp'}_${randomUUID().replaceAll('-', '')}`;
       if (chatRequest.stream) {
         status = 200;
+        if (clientDisconnected()) return;
         response.writeHead(status, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
@@ -89,17 +94,21 @@ export function createProxyServer({
           ? chatSseToAnthropicEvents(upstream.body, id, chatRequest.model)
           : chatSseToResponseEvents(upstream.body, id, chatRequest.model);
         for await (const event of events) {
+          if (clientDisconnected()) return;
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         }
-        response.end();
+        if (!clientDisconnected()) response.end();
         return;
       }
 
       const completion = await upstream.json();
       status = 200;
-      return json(response, status, anthropic
-        ? chatCompletionToAnthropicMessage(completion, id, chatRequest.model)
-        : responseObject(id, chatRequest.model, chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model)));
+      if (!clientDisconnected()) {
+        json(response, status, anthropic
+          ? chatCompletionToAnthropicMessage(completion, id, chatRequest.model)
+          : responseObject(id, chatRequest.model, chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model)));
+      }
+      return;
     } catch (error) {
       if (outcome === 'client_abort') return;
       if (outcome === 'timeout') {
@@ -108,19 +117,24 @@ export function createProxyServer({
           ? anthropicError('Upstream request timed out.', 'timeout_error')
           : errorBody('Upstream request timed out.', 'timeout');
         if (response.headersSent) {
-          response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
-          response.end();
+          if (!clientDisconnected()) {
+            response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
+            response.end();
+          }
           return;
         }
-        return json(response, status, body);
+        if (!clientDisconnected()) json(response, status, body);
+        return;
       }
       if (response.headersSent) {
         status = 502;
         const body = pathname === '/v1/messages'
           ? anthropicError('Upstream stream failed')
           : errorBody('Upstream stream failed', 'upstream_stream_error');
-        response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
-        response.end();
+        if (!clientDisconnected()) {
+          response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
+          response.end();
+        }
         return;
       }
       status = error.status ?? (error instanceof SyntaxError ? 400 : 502);
@@ -128,7 +142,8 @@ export function createProxyServer({
         error instanceof SyntaxError ? 'Invalid JSON request body' : 'Upstream request failed',
         error instanceof SyntaxError ? 'invalid_json' : 'upstream_error'
       );
-      return json(response, status, body);
+      if (!clientDisconnected()) json(response, status, body);
+      return;
     } finally {
       clearTimeout(timeout);
       request.removeListener('aborted', clientAborted);
