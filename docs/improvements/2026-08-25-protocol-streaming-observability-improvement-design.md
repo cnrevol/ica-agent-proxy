@@ -215,19 +215,3 @@ OpenAI Responses 路由使用现有 OpenAI 风格错误体；Anthropic Messages 
 5. 扩充回归测试，并更新 README 与 CLAUDE.md。
 
 每阶段必须通过相关测试后才进入下一阶段；所有阶段完成后执行完整 Node 和 PowerShell 测试集。
-
-## Fix round 1 report
-
-- 状态：完成。
-- 根因：断连后仍可能继续消费一个忽略 abort signal 的上游流；回归测试也错误引用了未定义的 `writes` 变量，导致测试本身失败。
-- 修复：将断连状态作为所有后续响应写入和结束操作的前置条件，并让回归测试记录 `response.write` 与 `response.end` 操作，在释放上游流后断言没有新增操作。
-- 验证：`node --test test/upstream.test.mjs test/server.test.mjs`，21 项通过。
-
-## Final fix wave report
-
-- 状态：完成。
-- 修复：集中上游端点解析；默认请求 `https://api.servicesessentials.ibm.com/v1/chat-models/chat/completions`，并支持通过 `IBMICA_BASE_URL`、`IBMICA_API_PATH` 与 `IBMICA_CHAT_COMPLETIONS_PATH` 组成端点。`IBMICA_CHAT_COMPLETIONS_URL` 继续以精确 URL 形式优先覆盖。
-- 一致性：代理和 `scripts/validate-live.mjs` 现在使用同一个上游配置和 URL 解析器，避免两条调用路径使用不同的默认值或路径拼接规则。
-- 回归：新增默认端点和精确 URL 覆盖的单元测试；保留未指定组合路径时的原有 `/chat/completions` 行为。
-- 验证：`npm test`（51 项通过）；`npm run test:launcher`（通过）；`powershell -NoProfile -ExecutionPolicy Bypass -File test/health-check-deadline.ps1`（通过）。
-- 现场验证：未运行 `node .\scripts\validate-live.mjs`，因为它需要 `IBMICA_API_KEY` 和一个有意启动的本地代理。
