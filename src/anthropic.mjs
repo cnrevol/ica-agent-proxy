@@ -72,6 +72,7 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
   yield { type: 'message_start', message };
 
   let textBlockOpen = false;
+  let usage;
   const toolBlocks = new Map();
 
   for await (const data of sseDataPayloads(readable)) {
@@ -83,7 +84,7 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
       yield {
         type: 'message_delta',
         delta: { stop_reason: toolBlocks.size > 0 ? 'tool_use' : 'end_turn', stop_sequence: null },
-        usage: { output_tokens: 0 }
+        usage: anthropicOutputUsage(usage)
       };
       yield { type: 'message_stop' };
       return;
@@ -96,6 +97,7 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
       throw new Error('Malformed upstream SSE JSON frame.');
     }
 
+    if (payload.usage) usage = payload.usage;
     const delta = payload.choices?.[0]?.delta ?? {};
     if (delta.content) {
       if (!textBlockOpen) {
@@ -132,6 +134,10 @@ export async function* chatSseToAnthropicEvents(readable, messageId, model) {
   }
 
   throw new Error('Upstream SSE stream ended before [DONE].');
+}
+
+function anthropicOutputUsage(usage) {
+  return { output_tokens: usage?.completion_tokens ?? 0 };
 }
 
 export function anthropicError(message, type = 'api_error') {

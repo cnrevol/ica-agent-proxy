@@ -230,6 +230,56 @@ test('anthropic messages proxy streams chat completion deltas as anthropic event
   }
 });
 
+test('streamed Anthropic request includes usage options and reports final output usage', async () => {
+  let chatRequest;
+  const server = createProxyServer({
+    apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async (_url, init) => {
+      chatRequest = JSON.parse(init.body);
+      return new Response(Readable.from([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n',
+        'data: [DONE]\n\n'
+      ]));
+    }
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', max_tokens: 8, stream: true, messages: [{ role: 'user', content: 'Hi' }] })
+    });
+    const text = await response.text();
+    const delta = JSON.parse(text.match(/event: message_delta\ndata: (.+)\n\n/)[1]);
+    assert.deepEqual(chatRequest.stream_options, { include_usage: true });
+    assert.deepEqual(delta.usage, { output_tokens: 3 });
+  } finally {
+    await close(server);
+  }
+});
+
+test('Anthropic stream reports zero output usage when upstream supplies none', async () => {
+  const server = createProxyServer({
+    apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async () => new Response(Readable.from([
+      'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+      'data: [DONE]\n\n'
+    ]))
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', max_tokens: 8, stream: true, messages: [{ role: 'user', content: 'Hi' }] })
+    });
+    const text = await response.text();
+    const delta = JSON.parse(text.match(/event: message_delta\ndata: (.+)\n\n/)[1]);
+    assert.deepEqual(delta.usage, { output_tokens: 0 });
+  } finally {
+    await close(server);
+  }
+});
+
 test('anthropic messages proxy can use an exact chat completions URL', async () => {
   const calls = [];
   const server = createProxyServer({

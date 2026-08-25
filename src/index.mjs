@@ -4,7 +4,13 @@ import { resolveUpstreamConfig } from './upstream.mjs';
 const port = parsePort(process.argv.slice(2));
 const server = createProxyServer({
   ...resolveUpstreamConfig(process.env),
-  log: (entry) => console.error(`[proxy] ${entry.method} ${entry.path} ${entry.status}`)
+  log: (entry) => console.error([
+    `[proxy] ${entry.method} ${entry.path} ${entry.status}`,
+    `durationMs=${entry.durationMs}`,
+    `outcome=${entry.outcome}`,
+    ...(entry.upstreamStatus === undefined ? [] : [`upstreamStatus=${entry.upstreamStatus}`]),
+    ...(entry.upstreamRequestId === undefined ? [] : [`upstreamRequestId=${entry.upstreamRequestId}`])
+  ].join(' '))
 });
 
 server.listen(port, '127.0.0.1', () => {

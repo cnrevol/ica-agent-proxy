@@ -127,15 +127,74 @@ test('standard CRLF SSE frames are translated', async () => {
   assert.equal(events.at(-1).type, 'response.completed');
 });
 
-test('logger receives only the request pathname', async () => {
+test('logger records only safe lifecycle metadata and upstream request ID', async () => {
   const entries = [];
   const server = createProxyServer({
-    fetchImpl: mockFetch(), apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log(entry) { entries.push(entry); }
+    apiKey: 'api-key-secret', upstreamBaseUrl: 'https://upstream.test/v1', log(entry) { entries.push(entry); },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+      headers: { 'x-request-id': 'safe-id', 'x-secret': 'do-not-log' }
+    })
   });
   await listen(server);
   try {
-    await fetch(`http://127.0.0.1:${server.address().port}/health?secret=do-not-log`);
-    assert.equal(entries.at(-1).path, '/health');
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses?token=leak-me`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client-secret' },
+      body: JSON.stringify({ model: 'm', input: 'body-secret' })
+    });
+    assert.equal(response.status, 200);
+    const entry = entries.at(-1);
+    assert.deepEqual(Object.keys(entry).sort(), ['durationMs', 'method', 'outcome', 'path', 'status', 'upstreamRequestId', 'upstreamStatus']);
+    assert.equal(entry.method, 'POST');
+    assert.equal(entry.path, '/v1/responses');
+    assert.equal(entry.status, 200);
+    assert.equal(entry.outcome, 'completed');
+    assert.equal(entry.upstreamStatus, 200);
+    assert.equal(entry.upstreamRequestId, 'safe-id');
+    assert.equal(Number.isInteger(entry.durationMs), true);
+    const serialized = JSON.stringify(entry);
+    for (const secret of ['leak-me', 'body-secret', 'api-key-secret', 'do-not-log', 'Bearer', 'authorization']) {
+      assert.doesNotMatch(serialized, new RegExp(secret, 'i'));
+    }
+  } finally {
+    await close(server);
+  }
+});
+
+test('logger records timeout lifecycle outcome', async () => {
+  const entries = [];
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log(entry) { entries.push(entry); },
+    fetchImpl: pendingFetchUntilAbort
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi' })
+    });
+    assert.equal(response.status, 504);
+    assert.deepEqual(entries.at(-1).outcome, 'timeout');
+    assert.equal(entries.at(-1).status, 504);
+  } finally {
+    await close(server);
+  }
+});
+
+test('logger records upstream error lifecycle outcome and status', async () => {
+  const entries = [];
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log(entry) { entries.push(entry); },
+    fetchImpl: mockFetch(new Response('failure', { status: 500 }))
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi' })
+    });
+    assert.equal(response.status, 500);
+    assert.equal(entries.at(-1).outcome, 'upstream_error');
+    assert.equal(entries.at(-1).upstreamStatus, 500);
   } finally {
     await close(server);
   }
@@ -147,7 +206,10 @@ test('proxy posts translated payload and forwards non-streaming output', async (
     apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1/', log() {},
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
-      return new Response(JSON.stringify({ choices: [{ message: { content: 'Hello' }}] }), { status: 200 });
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: 'Hello' }}],
+        usage: { prompt_tokens: 7, completion_tokens: 3 }
+      }), { status: 200 });
     }
   });
   await listen(server);
@@ -163,6 +225,7 @@ test('proxy posts translated payload and forwards non-streaming output', async (
     assert.equal(JSON.parse(calls[0].init.body).messages[0].content, 'Hi');
     assert.equal(result.object, 'response');
     assert.equal(result.output[0].content[0].text, 'Hello');
+    assert.deepEqual(result.usage, { input_tokens: 7, output_tokens: 3, total_tokens: 10 });
   } finally {
     await close(server);
   }
@@ -188,8 +251,9 @@ test('proxy emits an SSE error rather than response.completed when upstream ends
 });
 
 test('proxy emits an upstream_stream_error SSE event for malformed JSON after a valid frame', async () => {
+  const entries = [];
   const server = createProxyServer({
-    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log(entry) { entries.push(entry); },
     fetchImpl: mockFetch(new Response(sse([
       'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
       'data: malformed-json\n\n'
@@ -206,6 +270,7 @@ test('proxy emits an upstream_stream_error SSE event for malformed JSON after a 
     assert.match(text, /event: error/);
     assert.match(text, /"code":"upstream_stream_error"/);
     assert.doesNotMatch(text, /event: response\.completed/);
+    assert.equal(entries.at(-1).outcome, 'proxy_error');
   } finally {
     await close(server);
   }
@@ -229,6 +294,42 @@ test('proxy serializes translated events as SSE for streamed requests', async ()
   } finally {
     await close(server);
   }
+});
+
+test('streamed Responses request includes usage options and completes with mapped usage', async () => {
+  let chatRequest;
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async (_url, init) => {
+      chatRequest = JSON.parse(init.body);
+      return new Response(sse([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n',
+        'data: [DONE]\n\n'
+      ]));
+    }
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi', stream: true })
+    });
+    const text = await response.text();
+    const completed = JSON.parse(text.match(/event: response\.completed\ndata: (.+)\n\n/)[1]);
+    assert.deepEqual(chatRequest.stream_options, { include_usage: true });
+    assert.deepEqual(completed.response.usage, { input_tokens: 7, output_tokens: 3, total_tokens: 10 });
+  } finally {
+    await close(server);
+  }
+});
+
+test('Responses completion omits usage when upstream supplies none', async () => {
+  const events = await collect(chatSseToResponseEvents(
+    sse(['data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n', 'data: [DONE]\n\n']),
+    'resp_1', 'm'
+  ));
+  assert.equal(Object.hasOwn(events.at(-1).response, 'usage'), false);
 });
 
 function pendingFetchUntilAbort(_url, init) {

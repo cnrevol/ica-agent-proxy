@@ -21,6 +21,7 @@ npm test
 node --test test\server.test.mjs
 node --test test\translate.test.mjs
 node --test test\anthropic.test.mjs
+node --test test\sse.test.mjs
 
 # Run PowerShell checks
 powershell -NoProfile -ExecutionPolicy Bypass -File test\health-check-deadline.ps1
@@ -30,7 +31,7 @@ npm run test:launcher
 node .\scripts\validate-live.mjs
 ```
 
-`validate-live.mjs` uses `MODEL`, `PORT`, `IBMICA_BASE_URL`, and `IBMICA_CHAT_COMPLETIONS_URL` environment variables as overrides. The process entry point requires `IBMICA_API_KEY`; it defaults the upstream base URL to `https://api.nextgen-beta.ica.ibm.com/ica/v1` and appends `/chat/completions` unless `IBMICA_CHAT_COMPLETIONS_URL` supplies an exact endpoint.
+`validate-live.mjs` uses `MODEL`, `PORT`, `IBMICA_BASE_URL`, and `IBMICA_CHAT_COMPLETIONS_URL` environment variables as overrides. The process entry point requires `IBMICA_API_KEY`; it defaults the upstream base URL to `https://api.nextgen-beta.ica.ibm.com/ica/v1` and appends `/chat/completions` unless `IBMICA_CHAT_COMPLETIONS_URL` supplies an exact endpoint. `IBMICA_REQUEST_TIMEOUT_MS` is optional and defaults to `120000`; it must be a positive safe integer or startup fails.
 
 ## Architecture
 
@@ -43,12 +44,12 @@ The proxy binds to `127.0.0.1` only. `src/index.mjs` reads environment configura
 - `POST /v1/responses`, translating OpenAI Responses API payloads to upstream Chat Completions.
 - `POST /v1/messages`, translating Anthropic Messages API payloads to upstream Chat Completions.
 
-Both POST routes send `Authorization: Bearer <IBMICA_API_KEY>` upstream. Non-streaming requests translate a Chat Completions response back into the caller's native response shape. Streaming requests parse upstream Chat Completions SSE frames and emit the corresponding Responses or Anthropic SSE event sequence. An upstream stream must terminate with `[DONE]`; malformed frames or premature termination are surfaced as stream errors rather than as successful completion events.
+Both POST routes send `Authorization: Bearer <IBMICA_API_KEY>` upstream. Non-streaming requests translate a Chat Completions response back into the caller's native response shape. Streaming requests parse upstream Chat Completions SSE frames and emit the corresponding Responses or Anthropic SSE event sequence. An upstream stream must terminate with `[DONE]`; malformed frames or premature termination are surfaced as stream errors rather than as successful completion events. Requests have an optional `IBMICA_REQUEST_TIMEOUT_MS` deadline (default `120000`) and cancel upstream work when the client disconnects. Logs contain safe lifecycle metadata only—never headers, bodies, queries, authorization values, or keys.
 
 Translation is intentionally split by caller protocol:
 
 - `src/translate.mjs` handles OpenAI Responses requests and response objects. It supports developer/system/user messages, text and image inputs, and function tool calls plus continuations. Unsupported input types produce OpenAI-style 400 compatibility errors.
-- `src/anthropic.mjs` handles Anthropic Messages requests and message objects. It maps system content, text, tools, tool-use history, tool results, and Anthropic streaming events. Unsupported Anthropic roles or content produce Anthropic-style 400 errors.
+- `src/anthropic.mjs` handles Anthropic Messages requests and message objects. It maps system content, text, tools, and Anthropic streaming events. Anthropic tool-use history becomes native Chat Completions assistant `tool_calls` followed by `tool` result messages, not Observation text. Unsupported Anthropic roles or content produce Anthropic-style 400 errors.
 
 The upstream protocol is always Chat Completions. Preserve the explicit compatibility failures when adding protocol support: unsupported client features should not be silently discarded. The tests in `test/` exercise translators and the server using injected `fetchImpl` stubs; no network credential is needed for the normal suite. PowerShell tests cover the Codex launcher’s missing-key behavior and the health polling deadline implemented in `scripts/health-check.psm1`.
 

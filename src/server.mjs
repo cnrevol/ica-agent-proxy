@@ -26,11 +26,14 @@ export function createProxyServer({
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
 
   return createServer(async (request, response) => {
+    const startedAt = performance.now();
     const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
     const controller = new AbortController();
     let outcome = 'completed';
     let timeout;
     let status = 500;
+    let upstreamStatus;
+    let upstreamRequestId;
     const clientAborted = () => {
       if (!response.writableEnded) {
         outcome = 'client_abort';
@@ -57,7 +60,11 @@ export function createProxyServer({
 
       const anthropic = pathname === '/v1/messages';
       const body = await readJson(request);
-      const chatRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
+      const translatedRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
+      const chatRequest = {
+        ...translatedRequest,
+        ...(translatedRequest.stream ? { stream_options: { include_usage: true } } : {})
+      };
       timeout = setTimeout(() => {
         outcome = 'timeout';
         controller.abort(new Error('Upstream request timed out.'));
@@ -72,8 +79,11 @@ export function createProxyServer({
         body: JSON.stringify(chatRequest),
         signal: controller.signal
       });
+      upstreamStatus = upstream.status;
+      upstreamRequestId = upstream.headers.get('x-request-id') ?? undefined;
 
       if (!upstream.ok) {
+        outcome = 'upstream_error';
         status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
         if (!clientDisconnected()) {
           json(response, status, anthropic ? anthropicError('Upstream request failed') : errorBody('Upstream request failed', 'upstream_error'));
@@ -106,7 +116,13 @@ export function createProxyServer({
       if (!clientDisconnected()) {
         json(response, status, anthropic
           ? chatCompletionToAnthropicMessage(completion, id, chatRequest.model)
-          : responseObject(id, chatRequest.model, chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model)));
+          : responseObject(
+            id,
+            chatRequest.model,
+            chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model),
+            'completed',
+            responseUsage(completion.usage)
+          ));
       }
       return;
     } catch (error) {
@@ -128,6 +144,7 @@ export function createProxyServer({
       }
       if (response.headersSent) {
         status = 502;
+        outcome = 'proxy_error';
         const body = pathname === '/v1/messages'
           ? anthropicError('Upstream stream failed')
           : errorBody('Upstream stream failed', 'upstream_stream_error');
@@ -138,6 +155,7 @@ export function createProxyServer({
         return;
       }
       status = error.status ?? (error instanceof SyntaxError ? 400 : 502);
+      if (!(error instanceof SyntaxError) && !error.status) outcome = 'upstream_error';
       const body = error.body ?? errorBody(
         error instanceof SyntaxError ? 'Invalid JSON request body' : 'Upstream request failed',
         error instanceof SyntaxError ? 'invalid_json' : 'upstream_error'
@@ -148,8 +166,15 @@ export function createProxyServer({
       clearTimeout(timeout);
       request.removeListener('aborted', clientAborted);
       response.removeListener('close', clientAborted);
-      // Deliberately excludes headers and bodies because they may contain credentials or sensitive data.
-      log({ method: request.method, path: pathname, status, outcome });
+      log({
+        method: request.method,
+        path: pathname,
+        status,
+        durationMs: Math.round(performance.now() - startedAt),
+        outcome,
+        ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
+        ...(upstreamRequestId === undefined ? {} : { upstreamRequestId })
+      });
     }
   });
 }
@@ -158,6 +183,7 @@ export async function* chatSseToResponseEvents(readable, responseId, model) {
   if (!readable) throw new Error('Upstream stream has no body.');
 
   let textItem;
+  let usage;
   const toolItems = new Map();
 
   yield { type: 'response.created', response: responseObject(responseId, model, [], 'in_progress') };
@@ -168,7 +194,10 @@ export async function* chatSseToResponseEvents(readable, responseId, model) {
         yield outputItemDone(item, toolOutputIndex(textItem, toolItems, index));
       }
       if (textItem) yield outputItemDone(textItem, 0);
-      yield { type: 'response.completed', response: responseObject(responseId, model, responseOutput(textItem, toolItems)) };
+      yield {
+        type: 'response.completed',
+        response: responseObject(responseId, model, responseOutput(textItem, toolItems), 'completed', responseUsage(usage))
+      };
       return;
     }
 
@@ -178,6 +207,7 @@ export async function* chatSseToResponseEvents(readable, responseId, model) {
     } catch {
       throw new Error('Malformed upstream SSE JSON frame.');
     }
+    if (payload.usage) usage = payload.usage;
     const delta = payload.choices?.[0]?.delta ?? {};
     if (delta.content) {
       if (!textItem) {
@@ -235,8 +265,23 @@ function functionCallItem(call, responseId, model) {
   return { id, type: 'function_call', status: 'in_progress', call_id: id, name: call.function?.name ?? '', arguments: '', model };
 }
 
-function responseObject(id, model, output, status = 'completed') {
-  return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model, status, output };
+function responseObject(id, model, output, status = 'completed', usage) {
+  return {
+    id,
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    model,
+    status,
+    output,
+    ...(usage === undefined ? {} : { usage })
+  };
+}
+
+function responseUsage(usage) {
+  if (!usage) return undefined;
+  const input_tokens = usage.prompt_tokens ?? 0;
+  const output_tokens = usage.completion_tokens ?? 0;
+  return { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens };
 }
 
 function chatCompletionsUrl(baseUrl, exactUrl) {
