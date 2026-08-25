@@ -1,0 +1,57 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Runtime and commands
+
+This is an ESM Node.js project that deliberately uses only Node built-ins. Use Node.js 18+ (built-in `fetch` is required). There is no build step, dependency-install step, or lint command defined in `package.json`.
+
+```powershell
+# Start the loopback-only proxy (requires IBMICA_API_KEY in the environment)
+node .\src\index.mjs --port 8787
+
+# Start Codex through the launcher; it starts the proxy, waits for /health, then stops it on exit
+.\scripts\start-codex.ps1
+.\scripts\start-codex.ps1 -Port 8787 -Model gpt-5.6-terra-dzus
+
+# Run all JavaScript tests
+npm test
+
+# Run one JavaScript test file
+node --test test\server.test.mjs
+node --test test\translate.test.mjs
+node --test test\anthropic.test.mjs
+
+# Run PowerShell checks
+powershell -NoProfile -ExecutionPolicy Bypass -File test\health-check-deadline.ps1
+npm run test:launcher
+
+# With a running local proxy and IBMICA_API_KEY, validate direct and proxied live calls
+node .\scripts\validate-live.mjs
+```
+
+`validate-live.mjs` uses `MODEL`, `PORT`, `IBMICA_BASE_URL`, and `IBMICA_CHAT_COMPLETIONS_URL` environment variables as overrides. The process entry point requires `IBMICA_API_KEY`; it defaults the upstream base URL to `https://api.nextgen-beta.ica.ibm.com/ica/v1` and appends `/chat/completions` unless `IBMICA_CHAT_COMPLETIONS_URL` supplies an exact endpoint.
+
+## Architecture
+
+The proxy binds to `127.0.0.1` only. `src/index.mjs` reads environment configuration, parses the optional `--port` argument (default `8787`), and constructs the HTTP server from `src/server.mjs`.
+
+`createProxyServer` in `src/server.mjs` owns routing, upstream calls, response serialization, request-size enforcement (10 MiB), and request metadata logging. It exposes:
+
+- `GET /health` for local readiness checks.
+- `GET /v1/models`, an empty OpenAI-shaped model list for client compatibility.
+- `POST /v1/responses`, translating OpenAI Responses API payloads to upstream Chat Completions.
+- `POST /v1/messages`, translating Anthropic Messages API payloads to upstream Chat Completions.
+
+Both POST routes send `Authorization: Bearer <IBMICA_API_KEY>` upstream. Non-streaming requests translate a Chat Completions response back into the caller's native response shape. Streaming requests parse upstream Chat Completions SSE frames and emit the corresponding Responses or Anthropic SSE event sequence. An upstream stream must terminate with `[DONE]`; malformed frames or premature termination are surfaced as stream errors rather than as successful completion events.
+
+Translation is intentionally split by caller protocol:
+
+- `src/translate.mjs` handles OpenAI Responses requests and response objects. It supports developer/system/user messages, text and image inputs, and function tool calls plus continuations. Unsupported input types produce OpenAI-style 400 compatibility errors.
+- `src/anthropic.mjs` handles Anthropic Messages requests and message objects. It maps system content, text, tools, tool-use history, tool results, and Anthropic streaming events. Unsupported Anthropic roles or content produce Anthropic-style 400 errors.
+
+The upstream protocol is always Chat Completions. Preserve the explicit compatibility failures when adding protocol support: unsupported client features should not be silently discarded. The tests in `test/` exercise translators and the server using injected `fetchImpl` stubs; no network credential is needed for the normal suite. PowerShell tests cover the Codex launcher’s missing-key behavior and the health polling deadline implemented in `scripts/health-check.psm1`.
+
+## Client integration
+
+For Codex, point the provider base URL to `http://127.0.0.1:<port>/v1`; it must use the Responses protocol, not `wire_api = "chat"`. For Claude Code, set `ANTHROPIC_BASE_URL` to `http://127.0.0.1:<port>` and configure its model environment variables to the upstream model name. See `README.md` for the exact Codex and Claude Code configuration snippets.
