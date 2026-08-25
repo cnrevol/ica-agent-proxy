@@ -230,3 +230,85 @@ test('proxy serializes translated events as SSE for streamed requests', async ()
     await close(server);
   }
 });
+
+function pendingFetchUntilAbort(_url, init) {
+  return new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  });
+}
+
+test('client disconnect aborts the pending upstream request', async () => {
+  let upstreamSignal;
+  let signalReady;
+  let signalAborted;
+  const ready = new Promise((resolve) => { signalReady = resolve; });
+  const aborted = new Promise((resolve) => { signalAborted = resolve; });
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: (_url, init) => {
+      upstreamSignal = init.signal;
+      init.signal.addEventListener('abort', signalAborted, { once: true });
+      signalReady();
+      return pendingFetchUntilAbort(_url, init);
+    }
+  });
+  await listen(server);
+  try {
+    const { request } = await import('node:http');
+    const client = request({
+      host: '127.0.0.1', port: server.address().port, path: '/v1/responses', method: 'POST',
+      headers: { 'content-type': 'application/json' }
+    });
+    client.on('error', () => {});
+    client.end(JSON.stringify({ model: 'm', input: 'Hi' }));
+    await ready;
+    client.destroy();
+    await aborted;
+    assert.equal(upstreamSignal.aborted, true);
+  } finally {
+    await close(server);
+  }
+});
+
+test('upstream deadline returns OpenAI 504 error before response headers', async () => {
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log() {},
+    fetchImpl: pendingFetchUntilAbort
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi' })
+    });
+    assert.equal(response.status, 504);
+    assert.equal((await response.json()).error.code, 'timeout');
+  } finally {
+    await close(server);
+  }
+});
+
+test('upstream deadline emits an SSE error after a streamed response begins', async () => {
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log() {},
+    fetchImpl: async (_url, init) => new Response(Readable.from((async function* () {
+      yield 'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n';
+      await new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    })()))
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi', stream: true })
+    });
+    const text = await response.text();
+    assert.match(text, /event: error/);
+    assert.match(text, /"code":"timeout"/);
+    assert.doesNotMatch(text, /event: response\.completed/);
+  } finally {
+    await close(server);
+  }
+});

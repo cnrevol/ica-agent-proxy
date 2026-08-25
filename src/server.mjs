@@ -20,13 +20,26 @@ export function createProxyServer({
   apiKey,
   upstreamBaseUrl,
   upstreamChatCompletionsUrl,
+  requestTimeoutMs = 120000,
   log = () => {}
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
 
   return createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+    const controller = new AbortController();
+    let outcome = 'completed';
+    let timeout;
     let status = 500;
+    const clientAborted = () => {
+      if (!response.writableEnded) {
+        outcome = 'client_abort';
+        controller.abort();
+      }
+    };
+    request.once('aborted', clientAborted);
+    response.once('close', clientAborted);
+
     try {
       if (request.method === 'GET' && pathname === '/health') {
         status = 200;
@@ -36,50 +49,18 @@ export function createProxyServer({
         status = 200;
         return json(response, status, { object: 'list', data: [], models: [] });
       }
-      if (request.method === 'POST' && pathname === '/v1/messages') {
-        const body = await readJson(request);
-        const chatRequest = anthropicRequestToChat(body);
-        const upstream = await fetchImpl(chatCompletionsUrl(upstreamBaseUrl, upstreamChatCompletionsUrl), {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            'content-type': 'application/json',
-            accept: chatRequest.stream ? 'text/event-stream' : 'application/json'
-          },
-          body: JSON.stringify(chatRequest)
-        });
-
-        if (!upstream.ok) {
-          status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
-          return json(response, status, anthropicError('Upstream request failed'));
-        }
-
-        const messageId = `msg_${randomUUID().replaceAll('-', '')}`;
-        if (chatRequest.stream) {
-          status = 200;
-          response.writeHead(status, {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-cache',
-            connection: 'keep-alive'
-          });
-          for await (const event of chatSseToAnthropicEvents(upstream.body, messageId, chatRequest.model)) {
-            response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-          }
-          response.end();
-          return;
-        }
-
-        const completion = await upstream.json();
-        status = 200;
-        return json(response, status, chatCompletionToAnthropicMessage(completion, messageId, chatRequest.model));
-      }
-      if (request.method !== 'POST' || pathname !== '/v1/responses') {
+      if (request.method !== 'POST' || !['/v1/messages', '/v1/responses'].includes(pathname)) {
         status = 404;
         return json(response, status, errorBody('Not found', 'not_found'));
       }
 
+      const anthropic = pathname === '/v1/messages';
       const body = await readJson(request);
-      const chatRequest = responsesRequestToChat(body);
+      const chatRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
+      timeout = setTimeout(() => {
+        outcome = 'timeout';
+        controller.abort(new Error('Upstream request timed out.'));
+      }, requestTimeoutMs);
       const upstream = await fetchImpl(chatCompletionsUrl(upstreamBaseUrl, upstreamChatCompletionsUrl), {
         method: 'POST',
         headers: {
@@ -87,15 +68,16 @@ export function createProxyServer({
           'content-type': 'application/json',
           accept: chatRequest.stream ? 'text/event-stream' : 'application/json'
         },
-        body: JSON.stringify(chatRequest)
+        body: JSON.stringify(chatRequest),
+        signal: controller.signal
       });
 
       if (!upstream.ok) {
         status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
-        return json(response, status, errorBody('Upstream request failed', 'upstream_error'));
+        return json(response, status, anthropic ? anthropicError('Upstream request failed') : errorBody('Upstream request failed', 'upstream_error'));
       }
 
-      const responseId = `resp_${randomUUID().replaceAll('-', '')}`;
+      const id = `${anthropic ? 'msg' : 'resp'}_${randomUUID().replaceAll('-', '')}`;
       if (chatRequest.stream) {
         status = 200;
         response.writeHead(status, {
@@ -103,7 +85,10 @@ export function createProxyServer({
           'cache-control': 'no-cache',
           connection: 'keep-alive'
         });
-        for await (const event of chatSseToResponseEvents(upstream.body, responseId, chatRequest.model)) {
+        const events = anthropic
+          ? chatSseToAnthropicEvents(upstream.body, id, chatRequest.model)
+          : chatSseToResponseEvents(upstream.body, id, chatRequest.model);
+        for await (const event of events) {
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         }
         response.end();
@@ -111,10 +96,24 @@ export function createProxyServer({
       }
 
       const completion = await upstream.json();
-      const output = chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, responseId, chatRequest.model);
       status = 200;
-      return json(response, status, responseObject(responseId, chatRequest.model, output));
+      return json(response, status, anthropic
+        ? chatCompletionToAnthropicMessage(completion, id, chatRequest.model)
+        : responseObject(id, chatRequest.model, chatMessageToResponseOutput(completion.choices?.[0]?.message ?? {}, id, chatRequest.model)));
     } catch (error) {
+      if (outcome === 'client_abort') return;
+      if (outcome === 'timeout') {
+        status = 504;
+        const body = pathname === '/v1/messages'
+          ? anthropicError('Upstream request timed out.', 'timeout_error')
+          : errorBody('Upstream request timed out.', 'timeout');
+        if (response.headersSent) {
+          response.write(`event: error\ndata: ${JSON.stringify(body)}\n\n`);
+          response.end();
+          return;
+        }
+        return json(response, status, body);
+      }
       if (response.headersSent) {
         status = 502;
         const body = pathname === '/v1/messages'
@@ -124,15 +123,18 @@ export function createProxyServer({
         response.end();
         return;
       }
-      status = error.status ?? (error instanceof SyntaxError ? 400 : 500);
+      status = error.status ?? (error instanceof SyntaxError ? 400 : 502);
       const body = error.body ?? errorBody(
-        error instanceof SyntaxError ? 'Invalid JSON request body' : 'Internal proxy error',
-        error instanceof SyntaxError ? 'invalid_json' : 'proxy_error'
+        error instanceof SyntaxError ? 'Invalid JSON request body' : 'Upstream request failed',
+        error instanceof SyntaxError ? 'invalid_json' : 'upstream_error'
       );
       return json(response, status, body);
     } finally {
+      clearTimeout(timeout);
+      request.removeListener('aborted', clientAborted);
+      response.removeListener('close', clientAborted);
       // Deliberately excludes headers and bodies because they may contain credentials or sensitive data.
-      log({ method: request.method, path: pathname, status });
+      log({ method: request.method, path: pathname, status, outcome });
     }
   });
 }
