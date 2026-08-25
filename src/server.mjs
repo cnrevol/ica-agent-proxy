@@ -111,8 +111,10 @@ export function createProxyServer({
         const events = anthropic
           ? chatSseToAnthropicEvents(upstream.body, id, chatRequest.model)
           : chatSseToResponseEvents(upstream.body, id, chatRequest.model);
-        for await (const event of events) {
-          if (outcome === 'timeout') throw controller.signal.reason;
+        const iterator = events[Symbol.asyncIterator]();
+        while (true) {
+          const { done, value: event } = await nextStreamEvent(iterator, controller.signal);
+          if (done) break;
           if (clientDisconnected()) return;
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         }
@@ -246,6 +248,18 @@ export async function* chatSseToResponseEvents(readable, responseId, model) {
   }
 
   throw new Error('Upstream SSE stream ended before [DONE].');
+}
+
+function nextStreamEvent(iterator, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+
+  let abort;
+  const aborted = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  return Promise.race([iterator.next(), aborted])
+    .finally(() => signal.removeEventListener('abort', abort));
 }
 
 function responseOutput(textItem, toolItems) {

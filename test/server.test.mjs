@@ -332,23 +332,14 @@ test('Responses completion omits usage when upstream supplies none', async () =>
   assert.equal(Object.hasOwn(events.at(-1).response, 'usage'), false);
 });
 
-test('timeout terminates a stream whose upstream iterator ignores abort before later events can serialize', async () => {
-  let releaseUpstream;
-  let timeoutObserved;
-  const release = new Promise((resolve) => { releaseUpstream = resolve; });
-  const timedOut = new Promise((resolve) => { timeoutObserved = resolve; });
+test('timeout ends an abort-ignoring stalled upstream stream without completing', { timeout: 100 }, async () => {
   const logs = [];
   const server = createProxyServer({
     apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log(entry) { logs.push(entry); },
-    fetchImpl: async (_url, init) => {
-      init.signal.addEventListener('abort', timeoutObserved, { once: true });
-      return new Response(Readable.from((async function* () {
-        yield 'data: {"choices":[{"delta":{"content":"first"}}]}\n\n';
-        await release;
-        yield 'data: {"choices":[{"delta":{"content":" late"}}]}\n\n';
-        yield 'data: [DONE]\n\n';
-      })()));
-    }
+    fetchImpl: async () => new Response(Readable.from((async function* () {
+      yield 'data: {"choices":[{"delta":{"content":"first"}}]}\n\n';
+      await new Promise(() => {});
+    })()))
   });
   await listen(server);
   try {
@@ -356,16 +347,12 @@ test('timeout terminates a stream whose upstream iterator ignores abort before l
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'm', input: 'Hi', stream: true })
     });
-    await timedOut;
-    releaseUpstream();
     const text = await response.text();
-    assert.deepEqual(logs.at(-1)?.outcome, 'timeout');
-    assert.match(text, /event: error/);
-    assert.match(text, /"code":"timeout"/);
-    assert.doesNotMatch(text, /"late"/);
+    assert.equal(logs.at(-1)?.outcome, 'timeout');
+    assert.equal((text.match(/event: error/g) ?? []).length, 1);
+    assert.match(text, /event: error\ndata: .*"code":"timeout"/);
     assert.doesNotMatch(text, /event: response\.completed/);
   } finally {
-    releaseUpstream();
     await close(server);
   }
 });

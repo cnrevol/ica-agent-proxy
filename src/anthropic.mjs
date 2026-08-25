@@ -1,8 +1,15 @@
 import { sseDataPayloads } from './sse.mjs';
 
 export function anthropicRequestToChat(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw compatibilityError('Anthropic request must be an object.');
+  }
+  if (!Array.isArray(request.messages)) {
+    throw compatibilityError('Anthropic messages must be an array.');
+  }
+
   const convertedMessages = [];
-  for (const message of request.messages ?? []) {
+  for (const message of request.messages) {
     convertedMessages.push(...anthropicMessageToChat(message));
   }
 
@@ -148,11 +155,17 @@ export function anthropicError(message, type = 'api_error') {
 }
 
 function anthropicMessageToChat(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    throw compatibilityError('Anthropic messages must be objects.');
+  }
   if (!['user', 'assistant'].includes(message.role)) {
     throw compatibilityError(`Unsupported Anthropic message role: ${message.role}.`);
   }
 
   if (!Array.isArray(message.content)) {
+    if (message.content !== undefined && typeof message.content !== 'string') {
+      throw compatibilityError('Anthropic message content must be a string or an array of content blocks.');
+    }
     return [{ role: message.role, content: message.content ?? '' }];
   }
 

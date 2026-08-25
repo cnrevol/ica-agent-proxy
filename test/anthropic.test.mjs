@@ -136,6 +136,31 @@ test('anthropic messages proxy preserves tool history as native chat messages', 
   }
 });
 
+test('anthropic messages route rejects malformed request and message structures', async () => {
+  const server = createProxyServer({
+    apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async () => { throw new Error('Malformed request must not reach upstream.'); }
+  });
+  await listen(server);
+  try {
+    for (const body of [
+      { model: 'm', messages: {} },
+      { model: 'm', messages: [null] },
+      { model: 'm', messages: [{ role: 'user', content: {} }] }
+    ]) {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      });
+      const result = await response.json();
+      assert.equal(response.status, 400);
+      assert.equal(result.type, 'error');
+      assert.equal(result.error.type, 'invalid_request_error');
+    }
+  } finally {
+    await close(server);
+  }
+});
+
 test('anthropic conversion preserves assistant text and multiple tool uses', () => {
   const chatRequest = anthropicRequestToChat({
     model: 'gpt-5.6-terra-dzus',
