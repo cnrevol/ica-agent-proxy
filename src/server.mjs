@@ -62,7 +62,7 @@ export function createProxyServer({
       }
 
       const anthropic = pathname === '/v1/messages';
-      const body = await readJson(request);
+      const body = await readJson(request, anthropic);
       const translatedRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
       const chatRequest = {
         ...translatedRequest,
@@ -112,6 +112,7 @@ export function createProxyServer({
           ? chatSseToAnthropicEvents(upstream.body, id, chatRequest.model)
           : chatSseToResponseEvents(upstream.body, id, chatRequest.model);
         for await (const event of events) {
+          if (outcome === 'timeout') throw controller.signal.reason;
           if (clientDisconnected()) return;
           response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         }
@@ -301,19 +302,37 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function readJson(request) {
+async function readJson(request, anthropic) {
   let size = 0;
+  let tooLarge = false;
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
     if (size > MAX_REQUEST_BYTES) {
-      const { status, body } = openAiError(413, 'Request body is too large.', 'request_too_large');
-      const error = new Error(body.error.message);
-      error.status = status;
-      error.body = body;
-      throw error;
+      tooLarge = true;
+    } else {
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (tooLarge) {
+    throw requestBodyError(anthropic, 413, 'Request body is too large.', 'request_too_large');
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw requestBodyError(anthropic, 400, 'Invalid JSON request body', 'invalid_json');
+    }
+    throw error;
+  }
+}
+
+function requestBodyError(anthropic, status, message, code) {
+  const body = anthropic
+    ? anthropicError(message, 'invalid_request_error')
+    : errorBody(message, code);
+  const error = new Error(message);
+  error.status = status;
+  error.body = body;
+  return error;
 }

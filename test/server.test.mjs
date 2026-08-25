@@ -332,6 +332,74 @@ test('Responses completion omits usage when upstream supplies none', async () =>
   assert.equal(Object.hasOwn(events.at(-1).response, 'usage'), false);
 });
 
+test('timeout terminates a stream whose upstream iterator ignores abort before later events can serialize', async () => {
+  let releaseUpstream;
+  let timeoutObserved;
+  const release = new Promise((resolve) => { releaseUpstream = resolve; });
+  const timedOut = new Promise((resolve) => { timeoutObserved = resolve; });
+  const logs = [];
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', requestTimeoutMs: 10, log(entry) { logs.push(entry); },
+    fetchImpl: async (_url, init) => {
+      init.signal.addEventListener('abort', timeoutObserved, { once: true });
+      return new Response(Readable.from((async function* () {
+        yield 'data: {"choices":[{"delta":{"content":"first"}}]}\n\n';
+        await release;
+        yield 'data: {"choices":[{"delta":{"content":" late"}}]}\n\n';
+        yield 'data: [DONE]\n\n';
+      })()));
+    }
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi', stream: true })
+    });
+    await timedOut;
+    releaseUpstream();
+    const text = await response.text();
+    assert.deepEqual(logs.at(-1)?.outcome, 'timeout');
+    assert.match(text, /event: error/);
+    assert.match(text, /"code":"timeout"/);
+    assert.doesNotMatch(text, /"late"/);
+    assert.doesNotMatch(text, /event: response\.completed/);
+  } finally {
+    releaseUpstream();
+    await close(server);
+  }
+});
+
+test('request parsing errors use the caller native error body shape', async () => {
+  const server = createProxyServer({
+    fetchImpl: mockFetch(), apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {}
+  });
+  await listen(server);
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    for (const [path, body, status, expectedType] of [
+      ['/v1/messages', '{', 400, 'anthropic'],
+      ['/v1/responses', '{', 400, 'openai'],
+      ['/v1/messages', 'x'.repeat(10 * 1024 * 1024 + 1), 413, 'anthropic'],
+      ['/v1/responses', 'x'.repeat(10 * 1024 * 1024 + 1), 413, 'openai']
+    ]) {
+      const response = await fetch(`${base}${path}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body
+      });
+      const result = await response.json();
+      assert.equal(response.status, status);
+      if (expectedType === 'anthropic') {
+        assert.equal(result.type, 'error');
+        assert.equal(result.error.type, 'invalid_request_error');
+      } else {
+        assert.equal(result.error.type, 'invalid_request_error');
+      }
+    }
+  } finally {
+    await close(server);
+  }
+});
+
 function pendingFetchUntilAbort(_url, init) {
   return new Promise((_resolve, reject) => {
     init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
