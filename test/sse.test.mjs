@@ -29,6 +29,19 @@ test('decodes UTF-8 characters split between byte chunks', async () => {
   );
 });
 
+test('flushes incomplete byte decoding before a string chunk', async () => {
+  const frame = Buffer.from('data: 你\n\n');
+  const characterStart = frame.indexOf(Buffer.from('你'));
+  assert.deepEqual(
+    await collect(sseDataPayloads(Readable.from([
+      frame.subarray(0, characterStart + 1),
+      'interleaved',
+      frame.subarray(characterStart + 1)
+    ]))),
+    ['�interleaved��']
+  );
+});
+
 test('does not yield a trailing frame without data', async () => {
   assert.deepEqual(await collect(sseDataPayloads(Readable.from(['event: ignored\n\n']))), []);
 });

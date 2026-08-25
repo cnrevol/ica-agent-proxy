@@ -4,7 +4,9 @@ export async function* sseDataPayloads(readable) {
   const decoder = new TextDecoder();
   let buffer = '';
   for await (const chunk of readable) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    buffer += typeof chunk === 'string'
+      ? decoder.decode() + chunk
+      : decoder.decode(chunk, { stream: true });
     yield* framesFromBuffer(() => buffer, (next) => { buffer = next; });
   }
   buffer += decoder.decode();
