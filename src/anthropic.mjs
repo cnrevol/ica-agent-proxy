@@ -1,21 +1,13 @@
-const OBSERVATION_HISTORY_SYSTEM_PROMPT = 'Observation blocks summarize previous local actions and results. Treat them as conversation context only. Do not reproduce Observation markup or write fake tool/function-call syntax. If another action is needed, use the available tool interface.';
-
 export function anthropicRequestToChat(request) {
   const convertedMessages = [];
-  let hasObservationHistory = false;
   for (const message of request.messages ?? []) {
-    if (hasToolHistory(message)) hasObservationHistory = true;
     convertedMessages.push(...anthropicMessageToChat(message));
   }
 
   const messages = [];
   const system = anthropicText(request.system);
-  if (system && hasObservationHistory) {
-    messages.push({ role: 'system', content: `${system}\n\n${OBSERVATION_HISTORY_SYSTEM_PROMPT}` });
-  } else if (system) {
+  if (system) {
     messages.push({ role: 'system', content: system });
-  } else if (hasObservationHistory) {
-    messages.push({ role: 'system', content: OBSERVATION_HISTORY_SYSTEM_PROMPT });
   }
   messages.push(...convertedMessages);
 
@@ -175,17 +167,36 @@ function anthropicMessageToChat(message) {
   const toolUses = message.content.filter((part) => part.type === 'tool_use');
   const toolResults = message.content.filter((part) => part.type === 'tool_result');
 
+  if (message.role === 'assistant' && toolResults.length > 0) {
+    throw compatibilityError('Anthropic assistant messages cannot contain tool_result content.');
+  }
+  if (message.role === 'user' && toolUses.length > 0) {
+    throw compatibilityError('Anthropic user messages cannot contain tool_use content.');
+  }
+
   const converted = [];
   if (message.role === 'assistant' && toolUses.length > 0) {
-    converted.push({ role: 'assistant', content: [text, ...toolUses.map(toolUseText)].filter(Boolean).join('\n') });
+    converted.push({
+      role: 'assistant',
+      content: text || null,
+      tool_calls: toolUses.map((part) => ({
+        id: requiredString(part.id, 'tool_use id'),
+        type: 'function',
+        function: {
+          name: requiredString(part.name, 'tool_use name'),
+          arguments: JSON.stringify(part.input ?? {})
+        }
+      }))
+    });
   } else if (text || toolResults.length === 0) {
     converted.push({ role: message.role, content: text });
   }
 
   for (const part of toolResults) {
     converted.push({
-      role: 'user',
-      content: toolResultText(part)
+      role: 'tool',
+      tool_call_id: requiredString(part.tool_use_id, 'tool_result tool_use_id'),
+      content: toolResultContent(part.content)
     });
   }
 
@@ -203,27 +214,19 @@ function anthropicToolToChat(tool) {
   };
 }
 
-function hasToolHistory(message) {
-  return Array.isArray(message.content) && message.content.some((part) => part.type === 'tool_use' || part.type === 'tool_result');
+function requiredString(value, field) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw compatibilityError(`Anthropic ${field} must be a non-empty string.`);
+  }
+  return value;
 }
 
-function toolUseText(part) {
-  return [
-    '[Observation]',
-    `Assistant requested local action: ${part.name ?? ''}`,
-    `Request id: ${part.id ?? ''}`,
-    `Input: ${JSON.stringify(part.input ?? {})}`,
-    '[/Observation]'
-  ].join('\n');
-}
-
-function toolResultText(part) {
-  return [
-    '[Observation]',
-    `Local action result for request ${part.tool_use_id ?? ''}:`,
-    anthropicText(part.content),
-    '[/Observation]'
-  ].join('\n');
+function toolResultContent(value) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value) || value.some((part) => part.type !== 'text' || typeof part.text !== 'string')) {
+    throw compatibilityError('Anthropic tool_result content must be text.');
+  }
+  return value.map((part) => part.text).join('');
 }
 
 function anthropicText(value) {

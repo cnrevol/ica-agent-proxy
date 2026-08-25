@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { createProxyServer } from '../src/server.mjs';
+import { anthropicRequestToChat } from '../src/anthropic.mjs';
 
 function listen(server, host = '127.0.0.1') {
   return new Promise((resolve) => server.listen(0, host, resolve));
@@ -63,7 +64,7 @@ test('anthropic messages proxy posts chat completions and returns a message', as
   }
 });
 
-test('anthropic messages proxy flattens tool history for ICA chat messages', async () => {
+test('anthropic messages proxy preserves tool history as native chat messages', async () => {
   const calls = [];
   const server = createProxyServer({
     apiKey: 'secret',
@@ -108,18 +109,17 @@ test('anthropic messages proxy flattens tool history for ICA chat messages', asy
     const chatRequest = JSON.parse(calls[0].init.body);
     assert.deepEqual(chatRequest.messages, [
       {
-        role: 'system',
-        content: 'Observation blocks summarize previous local actions and results. Treat them as conversation context only. Do not reproduce Observation markup or write fake tool/function-call syntax. If another action is needed, use the available tool interface.'
-      },
-      {
         role: 'assistant',
-        content: '[Observation]\nAssistant requested local action: read_file\nRequest id: call_0\nInput: {"path":"a.txt"}\n[/Observation]'
+        content: null,
+        tool_calls: [{
+          id: 'call_0',
+          type: 'function',
+          function: { name: 'read_file', arguments: '{"path":"a.txt"}' }
+        }]
       },
-      {
-        role: 'user',
-        content: '[Observation]\nLocal action result for request call_0:\nok\n[/Observation]'
-      }
+      { role: 'tool', tool_call_id: 'call_0', content: 'ok' }
     ]);
+    assert.equal(chatRequest.messages.some((message) => message.content?.includes('[Observation]')), false);
     assert.deepEqual(chatRequest.tools, [{
       type: 'function',
       function: { name: 'read_file', description: 'Read file', parameters: { type: 'object' } }
@@ -133,6 +133,61 @@ test('anthropic messages proxy flattens tool history for ICA chat messages', asy
     assert.equal(result.stop_reason, 'tool_use');
   } finally {
     await close(server);
+  }
+});
+
+test('anthropic conversion preserves assistant text and multiple tool uses', () => {
+  const chatRequest = anthropicRequestToChat({
+    model: 'gpt-5.6-terra-dzus',
+    messages: [{
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'I will inspect both files.' },
+        { type: 'tool_use', id: 'call_0', name: 'read_file', input: { path: 'a.txt' } },
+        { type: 'tool_use', id: 'call_1', name: 'read_file', input: { path: 'b.txt' } }
+      ]
+    }]
+  });
+
+  assert.deepEqual(chatRequest.messages, [{
+    role: 'assistant',
+    content: 'I will inspect both files.',
+    tool_calls: [
+      { id: 'call_0', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } },
+      { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.txt"}' } }
+    ]
+  }]);
+});
+
+test('anthropic conversion preserves user text and multiple tool results', () => {
+  const chatRequest = anthropicRequestToChat({
+    model: 'gpt-5.6-terra-dzus',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Both files were read.' },
+        { type: 'tool_result', tool_use_id: 'call_0', content: [{ type: 'text', text: 'a contents' }] },
+        { type: 'tool_result', tool_use_id: 'call_1', content: 'b contents' }
+      ]
+    }]
+  });
+
+  assert.deepEqual(chatRequest.messages, [
+    { role: 'user', content: 'Both files were read.' },
+    { role: 'tool', tool_call_id: 'call_0', content: 'a contents' },
+    { role: 'tool', tool_call_id: 'call_1', content: 'b contents' }
+  ]);
+});
+
+test('anthropic conversion rejects malformed tool results', () => {
+  for (const content of [
+    [{ type: 'tool_result', content: 'ok' }],
+    [{ type: 'tool_result', tool_use_id: 'call_0', content: [{ type: 'image', source: {} }] }]
+  ]) {
+    assert.throws(
+      () => anthropicRequestToChat({ model: 'gpt-5.6-terra-dzus', messages: [{ role: 'user', content }] }),
+      (error) => error.status === 400 && error.body?.error?.type === 'invalid_request_error'
+    );
   }
 });
 
