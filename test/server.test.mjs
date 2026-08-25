@@ -158,7 +158,7 @@ test('proxy posts translated payload and forwards non-streaming output', async (
     });
     const result = await response.json();
     assert.equal(response.status, 200);
-    assert.equal(calls[0].url, 'https://upstream.test/v1/chat/completions');
+    assert.equal(calls[0].url, 'https://upstream.test/v1/chat-models/chat/completions');
     assert.equal(calls[0].init.headers.authorization, 'Bearer secret');
     assert.equal(JSON.parse(calls[0].init.body).messages[0].content, 'Hi');
     assert.equal(result.object, 'response');

@@ -58,15 +58,22 @@ function toChatMessage(item) {
     throw compatibilityError(`Unsupported Responses input item type: ${item.type}.`);
   }
 
-  if (!['developer', 'system', 'user'].includes(item.role)) {
+  if (!['assistant', 'developer', 'system', 'user'].includes(item.role)) {
     throw compatibilityError(`Unsupported Responses message role: ${item.role}.`);
   }
 
   const content = Array.isArray(item.content)
-    ? item.content.map(toChatContentPart)
+    ? toChatContent(item)
     : item.content;
 
   return { role: item.role, content };
+}
+
+function toChatContent(item) {
+  if (item.role === 'assistant') {
+    return item.content.map(toChatText).join('');
+  }
+  return item.content.map(toChatContentPart);
 }
 
 function validateFunctionCall(item) {
@@ -91,8 +98,20 @@ function toChatContentPart(part) {
     return { type: 'text', text: part.text };
   }
 
+  if (part.type === 'output_text') {
+    return { type: 'text', text: part.text };
+  }
+
   if (part.type === 'input_image') {
     return { type: 'image_url', image_url: { url: part.image_url } };
+  }
+
+  throw compatibilityError(`Unsupported Responses content type: ${part.type}.`);
+}
+
+function toChatText(part) {
+  if (part.type === 'input_text' || part.type === 'output_text') {
+    return part.text ?? '';
   }
 
   throw compatibilityError(`Unsupported Responses content type: ${part.type}.`);

@@ -4,6 +4,8 @@
   "scripts": {
     "start": "node src/index.mjs",
     "test": "node --test",
-    "test:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File test/start-codex.missing-key.ps1"
+    "test:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File test/start-codex.missing-key.ps1",
+    "test:proxy-launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File test/start-proxy.missing-key.ps1",
+    "test:codex-client-launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File test/start-codex-client.mock.ps1"
   }
 }

@@ -157,6 +157,27 @@ test('converts Codex message input items', () => {
   }]);
 });
 
+test('converts assistant history messages from Codex input', () => {
+  const chat = responsesRequestToChat({
+    model: 'm',
+    input: [
+      { role: 'assistant', content: 'Ready.' },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'Previous answer.' }]
+      },
+      { role: 'user', content: 'Continue.' }
+    ]
+  });
+
+  assert.deepEqual(chat.messages, [
+    { role: 'assistant', content: 'Ready.' },
+    { role: 'assistant', content: 'Previous answer.' },
+    { role: 'user', content: 'Continue.' }
+  ]);
+});
+
 test('rejects unsupported top-level input items', () => {
   expectCompatibilityError(
     () => responsesRequestToChat({
@@ -171,9 +192,9 @@ test('rejects invalid message roles', () => {
   expectCompatibilityError(
     () => responsesRequestToChat({
       model: 'm',
-      input: [{ role: 'assistant', content: 'not allowed' }]
+      input: [{ role: 'tool', content: 'not allowed' }]
     }),
-    'Unsupported Responses message role: assistant.'
+    'Unsupported Responses message role: tool.'
   );
 });
 

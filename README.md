@@ -54,15 +54,35 @@ Optional parameters:
 
 ```powershell
 .\scripts\start-codex.ps1 -Port 8787 -Model gpt-5.6-terra-dzus
+.\scripts\start-codex.ps1 -UpstreamBaseUrl 'https://api.servicesessentials.ibm.com/v1'
 ```
 
-The launcher starts `node src/index.mjs --port <Port>`, waits up to 10 seconds for `http://127.0.0.1:<Port>/health`, adds `localhost`, `127.0.0.1`, and `::1` to `NO_PROXY` so Codex reaches the loopback proxy directly, then starts Codex with this local base URL override:
+The launcher defaults to the new IBM ICA base URL `https://api.servicesessentials.ibm.com/v1`. It clears any stale `IBMICA_CHAT_COMPLETIONS_URL` override unless `-KeepExactChatCompletionsUrl` is passed. It starts `node src/index.mjs --port <Port>`, waits up to 10 seconds for `http://127.0.0.1:<Port>/health`, adds `localhost`, `127.0.0.1`, and `::1` to both `NO_PROXY` and `no_proxy` so Codex reaches the loopback proxy directly, then starts Codex with this local base URL override:
 
 ```powershell
 codex -c 'model_provider="ibmica2"' -c 'model_providers.ibmica2.base_url="http://127.0.0.1:8787/v1"' -m gpt-5.6-terra-dzus
 ```
 
 When Codex exits, the launcher stops the proxy it started.
+
+## Start proxy and Codex separately
+
+In the first PowerShell window, start only the shared proxy:
+
+```powershell
+cd C:\worksapce\deepseek\dsh-plugin\codex-ica-proxy
+$env:IBMICA_API_KEY = '...'
+.\scripts\start-proxy.ps1
+```
+
+In a second PowerShell window, start Codex through the client launcher:
+
+```powershell
+cd C:\worksapce\deepseek\dsh-plugin\codex-ica-proxy
+.\scripts\start-codex-client.ps1
+```
+
+Do not start Codex with a plain `codex` command in a fresh shell when the system has an HTTP proxy configured. The client launcher is intentionally minimal: it sets both `NO_PROXY` and `no_proxy` to `localhost,127.0.0.1,::1`, then runs `codex @args`. It relies on your existing Codex `config.toml` for the provider and `base_url`.
 
 ## Codex Desktop configuration
 
@@ -122,7 +142,8 @@ $env:IBMICA_BASE_URL = 'https://api.nextgen-beta.ica.ibm.com/ica/v1'
 ## Direct proxy use
 
 ```powershell
-node .\src\index.mjs --port 8787
+$env:IBMICA_API_KEY = '...'
+.\scripts\start-proxy.ps1
 Invoke-RestMethod http://127.0.0.1:8787/health
 ```
 
@@ -130,6 +151,13 @@ The health response is:
 
 ```json
 {"status":"ok"}
+```
+
+The proxy started by `scripts\start-proxy.ps1` supports both clients at the same time:
+
+```text
+Codex base_url: http://127.0.0.1:8787/v1
+Claude Code ANTHROPIC_BASE_URL: http://127.0.0.1:8787
 ```
 
 The proxy logs only request method, pathname, and status. It deliberately does not log headers or bodies.
