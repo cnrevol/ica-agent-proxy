@@ -299,7 +299,7 @@ test('proxy serializes translated events as SSE for streamed requests', async ()
 test('streamed Responses request includes usage options and completes with mapped usage', async () => {
   let chatRequest;
   const server = createProxyServer({
-    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', includeStreamUsage: true, log() {},
     fetchImpl: async (_url, init) => {
       chatRequest = JSON.parse(init.body);
       return new Response(sse([
@@ -319,6 +319,32 @@ test('streamed Responses request includes usage options and completes with mappe
     const completed = JSON.parse(text.match(/event: response\.completed\ndata: (.+)\n\n/)[1]);
     assert.deepEqual(chatRequest.stream_options, { include_usage: true });
     assert.deepEqual(completed.response.usage, { input_tokens: 7, output_tokens: 3, total_tokens: 10 });
+  } finally {
+    await close(server);
+  }
+});
+
+test('streamed upstream requests omit usage options by default', async () => {
+  let chatRequest;
+  const server = createProxyServer({
+    apiKey: 'test', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    fetchImpl: async (_url, init) => {
+      chatRequest = JSON.parse(init.body);
+      return new Response(sse([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: [DONE]\n\n'
+      ]));
+    }
+  });
+  await listen(server);
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', input: 'Hi', stream: true })
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(Object.hasOwn(chatRequest, 'stream_options'), false);
   } finally {
     await close(server);
   }

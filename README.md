@@ -27,9 +27,10 @@ Optional parameters:
 ```powershell
 .\scripts\start-codex.ps1 -Port 8787 -Model gpt-5.6-terra-dzus
 $env:IBMICA_REQUEST_TIMEOUT_MS = '120000' # optional; default is 120000
+$env:IBMICA_INCLUDE_STREAM_USAGE = 'true' # optional; default is false
 ```
 
-`IBMICA_REQUEST_TIMEOUT_MS` must be a positive safe integer; invalid values prevent proxy startup. The proxy cancels its upstream work when the local client disconnects.
+`IBMICA_REQUEST_TIMEOUT_MS` must be a positive safe integer; invalid values prevent proxy startup. `IBMICA_INCLUDE_STREAM_USAGE` accepts `true`, `1`, `false`, `0`, or an empty value. Stream usage requests are disabled by default for upstream gateway compatibility; when disabled or unavailable, Anthropic stream responses report required usage as `0` and Responses stream responses omit `usage`. The proxy cancels its upstream work when the local client disconnects.
 
 The launcher starts `node src/index.mjs --port <Port>`, waits up to 10 seconds for `http://127.0.0.1:<Port>/health`, adds `localhost`, `127.0.0.1`, and `::1` to `NO_PROXY` so Codex reaches the loopback proxy directly, then starts Codex with this local base URL override:
 
@@ -109,7 +110,7 @@ The health response is:
 
 The proxy logs safe lifecycle metadata only: method, pathname, status, duration, outcome, and—when available—upstream status and request ID. It never logs request bodies, query strings, headers, authorization values, or keys.
 
-Anthropic tool-use history is forwarded as native Chat Completions assistant `tool_calls` followed by `tool` result messages; it is not converted to Observation text.
+Anthropic tool-use history is forwarded as native Chat Completions assistant `tool_calls` followed by adjacent `tool` result messages before any later user text; it is not converted to Observation text.
 
 ## Live validation
 

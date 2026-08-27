@@ -24,6 +24,37 @@ test('rejects invalid upstream request timeout values', () => {
   }
 });
 
+test('disables stream usage requests by default', () => {
+  assert.equal(resolveUpstreamConfig({ IBMICA_API_KEY: 'secret' }).includeStreamUsage, false);
+});
+
+test('enables stream usage requests only with an explicit true value', () => {
+  assert.equal(resolveUpstreamConfig({
+    IBMICA_API_KEY: 'secret',
+    IBMICA_INCLUDE_STREAM_USAGE: 'true'
+  }).includeStreamUsage, true);
+  assert.equal(resolveUpstreamConfig({
+    IBMICA_API_KEY: 'secret',
+    IBMICA_INCLUDE_STREAM_USAGE: '1'
+  }).includeStreamUsage, true);
+});
+
+test('accepts false-like stream usage request values', () => {
+  for (const value of ['false', '0', '']) {
+    assert.equal(resolveUpstreamConfig({
+      IBMICA_API_KEY: 'secret',
+      IBMICA_INCLUDE_STREAM_USAGE: value
+    }).includeStreamUsage, false);
+  }
+});
+
+test('rejects invalid stream usage request values', () => {
+  assert.throws(() => resolveUpstreamConfig({
+    IBMICA_API_KEY: 'secret',
+    IBMICA_INCLUDE_STREAM_USAGE: 'yes'
+  }), /IBMICA_INCLUDE_STREAM_USAGE/);
+});
+
 test('builds the default Services Essentials Chat Completions endpoint', () => {
   const config = resolveUpstreamConfig({ IBMICA_API_KEY: 'secret' });
 

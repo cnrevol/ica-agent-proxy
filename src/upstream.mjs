@@ -15,6 +15,12 @@ export function resolveRequestTimeoutMs(value) {
   return timeout;
 }
 
+export function resolveIncludeStreamUsage(value) {
+  if (value === undefined || value === '' || value === 'false' || value === '0') return false;
+  if (value === 'true' || value === '1') return true;
+  throw new Error('IBMICA_INCLUDE_STREAM_USAGE must be true, false, 1, 0, or empty.');
+}
+
 export function resolveUpstreamConfig(env) {
   const apiKey = env.IBMICA_API_KEY;
   if (!apiKey) throw new Error('IBMICA_API_KEY is not set.');
@@ -25,7 +31,8 @@ export function resolveUpstreamConfig(env) {
     upstreamApiPath: env.IBMICA_API_PATH ?? DEFAULT_IBMICA_API_PATH,
     upstreamChatCompletionsPath: env.IBMICA_CHAT_COMPLETIONS_PATH ?? DEFAULT_IBMICA_CHAT_COMPLETIONS_PATH,
     upstreamChatCompletionsUrl: env.IBMICA_CHAT_COMPLETIONS_URL,
-    requestTimeoutMs: resolveRequestTimeoutMs(env.IBMICA_REQUEST_TIMEOUT_MS)
+    requestTimeoutMs: resolveRequestTimeoutMs(env.IBMICA_REQUEST_TIMEOUT_MS),
+    includeStreamUsage: resolveIncludeStreamUsage(env.IBMICA_INCLUDE_STREAM_USAGE)
   };
 }
 

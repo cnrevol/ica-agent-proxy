@@ -195,6 +195,10 @@ function anthropicMessageToChat(message) {
     throw compatibilityError('Anthropic user messages cannot contain tool_use content.');
   }
 
+  if (message.role === 'user') {
+    return anthropicUserContentToChat(message.content);
+  }
+
   const converted = [];
   if (message.role === 'assistant' && toolUses.length > 0) {
     converted.push({
@@ -209,19 +213,38 @@ function anthropicMessageToChat(message) {
         }
       }))
     });
-  } else if (text || toolResults.length === 0) {
+  } else {
     converted.push({ role: message.role, content: text });
   }
 
-  for (const part of toolResults) {
-    converted.push({
-      role: 'tool',
-      tool_call_id: requiredString(part.tool_use_id, 'tool_result tool_use_id'),
-      content: toolResultContent(part.content)
-    });
+  return converted;
+}
+
+function anthropicUserContentToChat(content) {
+  const converted = [];
+  let text = '';
+  const flushText = () => {
+    if (text) {
+      converted.push({ role: 'user', content: text });
+      text = '';
+    }
+  };
+
+  for (const part of content) {
+    if (part.type === 'text') {
+      text += part.text;
+    } else if (part.type === 'tool_result') {
+      flushText();
+      converted.push({
+        role: 'tool',
+        tool_call_id: requiredString(part.tool_use_id, 'tool_result tool_use_id'),
+        content: toolResultContent(part.content)
+      });
+    }
   }
 
-  return converted;
+  flushText();
+  return converted.length > 0 ? converted : [{ role: 'user', content: '' }];
 }
 
 function anthropicToolToChat(tool) {

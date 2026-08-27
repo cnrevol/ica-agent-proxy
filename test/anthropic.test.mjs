@@ -204,6 +204,39 @@ test('anthropic conversion preserves user text and multiple tool results', () =>
   ]);
 });
 
+test('anthropic conversion preserves tool result before following user text', () => {
+  const chatRequest = anthropicRequestToChat({
+    model: 'gpt-5.6-terra-dzus',
+    messages: [
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'call_0', name: 'read_file', input: { path: 'a.txt' } }]
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'call_0', content: 'ok' },
+          { type: 'text', text: 'Continue.' }
+        ]
+      }
+    ]
+  });
+
+  assert.deepEqual(chatRequest.messages, [
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: 'call_0',
+        type: 'function',
+        function: { name: 'read_file', arguments: '{"path":"a.txt"}' }
+      }]
+    },
+    { role: 'tool', tool_call_id: 'call_0', content: 'ok' },
+    { role: 'user', content: 'Continue.' }
+  ]);
+});
+
 test('anthropic conversion rejects malformed tool results', () => {
   for (const content of [
     [{ type: 'tool_result', content: 'ok' }],
@@ -275,7 +308,7 @@ test('anthropic messages proxy streams chat completion deltas as anthropic event
 test('streamed Anthropic request includes usage options and reports final output usage', async () => {
   let chatRequest;
   const server = createProxyServer({
-    apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1', log() {},
+    apiKey: 'secret', upstreamBaseUrl: 'https://upstream.test/v1', includeStreamUsage: true, log() {},
     fetchImpl: async (_url, init) => {
       chatRequest = JSON.parse(init.body);
       return new Response(Readable.from([

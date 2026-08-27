@@ -24,6 +24,7 @@ export function createProxyServer({
   upstreamChatCompletionsPath,
   upstreamChatCompletionsUrl,
   requestTimeoutMs = 120000,
+  includeStreamUsage = false,
   log = () => {}
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
@@ -66,7 +67,7 @@ export function createProxyServer({
       const translatedRequest = anthropic ? anthropicRequestToChat(body) : responsesRequestToChat(body);
       const chatRequest = {
         ...translatedRequest,
-        ...(translatedRequest.stream ? { stream_options: { include_usage: true } } : {})
+        ...(translatedRequest.stream && includeStreamUsage ? { stream_options: { include_usage: true } } : {})
       };
       timeout = setTimeout(() => {
         outcome = 'timeout';
